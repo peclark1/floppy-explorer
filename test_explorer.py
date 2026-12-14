@@ -1,4 +1,5 @@
-import hashlib, os, struct, tempfile, unittest
+import hashlib, os, struct, tempfile, unittest, sys, subprocess
+from unittest.mock import patch
 from pathlib import Path
 from fat12 import FAT12,FATError
 from session import Session,exclusive_copy
@@ -24,8 +25,20 @@ class Tests(unittest.TestCase):
             p=Path(d)/'bad.img'; p.write_bytes(bytes(360*1024)); self.assertRaises(FATError,FAT12,p)
     def test_session(self):
         with tempfile.TemporaryDirectory() as d:
-            p=Path(d)/'original with spaces.img'; fixture(p); before=p.read_bytes(); b=Path(d)/'second.img'; fixture(b); work=Path(d)/'workspace'; fake=Path(d)/'dosbox'; fake.write_text('#!/bin/sh\nprintf changed > disk-1.img\n'); fake.chmod(0o755); s=Session([p],b,work,command=str(fake)); config=s.config.read_text(); self.assertIn('imgmount a',config); self.assertIn('imgmount b',config); self.assertIn('mount c',config); self.assertNotIn(str(p),config); s.launch(); self.assertEqual(s.process.wait(),0); self.assertEqual(p.read_bytes(),before); self.assertEqual(s.copies[0].read_bytes(),b'changed'); save=Path(d)/'saved.img'; exclusive_copy(s.copies[0],save); self.assertEqual(save.read_bytes(),b'changed'); self.assertRaises(FileExistsError,exclusive_copy,s.copies[0],save); root=s.root; s.cleanup(); self.assertFalse(root.exists())
+            p=Path(d)/'original with spaces.img'; fixture(p); before=p.read_bytes(); b=Path(d)/'second.img'; fixture(b); work=Path(d)/'workspace'
+            s=Session([p],b,work,command=sys.executable)
+            try:
+                config=s.config.read_text(encoding='mbcs' if os.name=='nt' else 'ascii'); self.assertIn('imgmount a',config); self.assertIn('imgmount b',config); self.assertIn('mount c',config); self.assertNotIn(str(p),config)
+                launch=subprocess.Popen
+                def fake_emulator(args,**kw):
+                    self.assertEqual(args,[sys.executable,'-conf',str(s.config)])
+                    return launch([sys.executable,'-c',"from pathlib import Path; Path('disk-1.img').write_bytes(b'changed')"],**kw)
+                with patch('session.subprocess.Popen',side_effect=fake_emulator): s.launch()
+                self.assertEqual(s.process.wait(),0); self.assertEqual(p.read_bytes(),before); self.assertEqual(s.copies[0].read_bytes(),b'changed')
+                save=Path(d)/'saved.img'; exclusive_copy(s.copies[0],save); self.assertEqual(save.read_bytes(),b'changed'); self.assertRaises(FileExistsError,exclusive_copy,s.copies[0],save); root=s.root
+            finally: s.cleanup()
+            self.assertFalse(root.exists())
     def test_boot_queue(self):
         with tempfile.TemporaryDirectory() as d:
-            p=Path(d)/'a.img'; fixture(p); s=Session([p,p],boot=True,command='/bin/true'); self.assertIn('boot ',s.config.read_text()); self.assertNotIn('mount c',s.config.read_text()); s.cleanup()
+            p=Path(d)/'a.img'; fixture(p); s=Session([p,p],boot=True,command=sys.executable); self.assertIn('boot ',s.config.read_text(encoding='mbcs' if os.name=='nt' else 'ascii')); self.assertNotIn('mount c',s.config.read_text(encoding='mbcs' if os.name=='nt' else 'ascii')); s.cleanup()
 if __name__=='__main__': unittest.main()

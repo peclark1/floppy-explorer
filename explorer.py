@@ -1,15 +1,21 @@
 #!/usr/bin/env python3
 """Floppy Archive Explorer: a separate, preservation-first desktop utility."""
 import argparse, hashlib, json, os, shutil, subprocess, tempfile, tkinter as tk
+import queue, threading, sqlite3
 from tkinter import ttk, filedialog, messagebox
 from pathlib import Path
-from fat12 import FAT12
+from historical import open_fs, PROFILES, configure_custom_cpm
+from archive_index import ArchiveIndex
+from health_ui import HealthPanel, collection
 from session import Session, emulator, exclusive_copy
+from emulator_ui import external_dialog, box86_dialog
+from advanced_ui import advanced, recovery_dialog, backup_dialog
+from catalog_ui import catalog_dialog
+from machine_ui import machine_dialog
 
+from platform_support import locations, open_host_path
 HOME=Path.home()
-DEFAULT=HOME/'floppy-archives'/'IBM'
-STATE=Path(os.environ.get('XDG_CONFIG_HOME',HOME/'.config'))/'floppy-archive-explorer'/'state.json'
-WORK=Path(os.environ.get('XDG_DATA_HOME',HOME/'.local/share'))/'floppy-archive-explorer'/'dosbox-c'
+DEFAULT,STATE,INDEX,WORK=locations()
 
 def load_state():
     try: return json.loads(STATE.read_text())
@@ -24,26 +30,34 @@ def discover(root):
 class App:
     def __init__(self, win, root=None, initial=None):
         self.win=win; self.state=load_state(); self.root=Path(root or self.state.get('root',DEFAULT)).expanduser().resolve(); self.external=[]; self.images=[]; self.current=None; self.fs=None; self.entries=[]; self.session=None; self.note_id=None; self.note_dirty=False; self.archive_ids={}; self.file_ids={}
+        self.profile_names=PROFILES
+        try:
+            names=configure_custom_cpm(self.state.get('custom_cpm_profiles',{})); self.profile_names=tuple(dict.fromkeys(PROFILES+names))
+        except ValueError as exc: messagebox.showwarning('Custom CP/M profiles',str(exc),parent=win)
         self.search=tk.StringVar(); self.filter=tk.StringVar(value='All disks'); self.status=tk.StringVar(value='Ready'); self.path_text=tk.StringVar(value=str(self.root)); self.details=tk.StringVar(); self.fav_text=tk.StringVar(value='☆ Favorite'); self.save_changes=tk.BooleanVar(value=False)
-        win.title('Floppy Archive Explorer'); win.geometry('1180x760'); win.minsize(850,560); win.protocol('WM_DELETE_WINDOW',self.close)
+        win.title('Floppy Archive Explorer 0.11'); win.geometry(self.state.get('geometry','1180x760')); win.minsize(850,560); win.protocol('WM_DELETE_WINDOW',self.close)
         style=ttk.Style(win); style.configure('Title.TLabel',font=('TkDefaultFont',17,'bold')); style.configure('Sub.TLabel',font=('TkDefaultFont',11,'bold')); style.configure('Treeview',rowheight=26)
-        top=ttk.Frame(win,padding=(14,10)); top.pack(fill='x'); ttk.Label(top,text='Floppy Archive Explorer',style='Title.TLabel').pack(side='left'); ttk.Label(top,text='Read-only archive browsing • disposable DOSBox images').pack(side='right')
-        bar=ttk.Frame(win,padding=(14,0,14,10)); bar.pack(fill='x'); ttk.Label(bar,text='Archive:').pack(side='left'); ttk.Entry(bar,textvariable=self.path_text,state='readonly').pack(side='left',fill='x',expand=True,padx=6); self.btn(bar,'Change root',self.choose_root); self.btn(bar,'Open IMG…',self.open_image); self.btn(bar,'Refresh',self.refresh)
+        top=ttk.Frame(win,padding=(14,10)); top.pack(fill='x'); ttk.Label(top,text='Floppy Archive Explorer',style='Title.TLabel').pack(side='left'); ttk.Button(top,text='Emulator settings…',command=self.emulator_settings).pack(side='right',padx=(10,0)); ttk.Label(top,text='Read-only archive browsing • disposable emulator images').pack(side='right')
+        bar=ttk.Frame(win,padding=(14,0,14,10)); bar.pack(fill='x'); ttk.Label(bar,text='Archive:').pack(side='left'); ttk.Entry(bar,textvariable=self.path_text,state='readonly').pack(side='left',fill='x',expand=True,padx=6); self.btn(bar,'Change root',self.choose_root); self.btn(bar,'Open IMG…',self.open_image); self.btn(bar,'Refresh',self.refresh); self.btn(bar,'Find files…',self.find_files); self.btn(bar,'Archive management…',lambda:catalog_dialog(self))
         panes=ttk.Panedwindow(win,orient='horizontal'); panes.pack(fill='both',expand=True,padx=14)
         left=ttk.Frame(panes,padding=(0,0,8,0)); right=ttk.Frame(panes,padding=(8,0,0,0)); panes.add(left,weight=1); panes.add(right,weight=2)
         ttk.Label(left,text='Archived disk images',style='Sub.TLabel').pack(anchor='w'); q=ttk.Frame(left); q.pack(fill='x',pady=6); ttk.Entry(q,textvariable=self.search).pack(side='left',fill='x',expand=True); combo=ttk.Combobox(q,textvariable=self.filter,values=('All disks','Favorites','Recent'),state='readonly',width=11); combo.pack(side='left',padx=(5,0)); combo.bind('<<ComboboxSelected>>',lambda e:self.populate()); self.search.trace_add('write',lambda *_:self.populate())
         self.disks=self.tree(left,('size',),('Size',),('Disk / image',)); self.disks.column('#0',width=280); self.disks.column('size',width=80,anchor='e'); self.disks.bind('<<TreeviewSelect>>',self.select_disk); self.disks.bind('<Double-1>',lambda e:self.launch_dialog() if self.disks.identify_row(e.y) else None)
-        a=ttk.Frame(left); a.pack(fill='x',pady=6); ttk.Button(a,textvariable=self.fav_text,command=self.favorite).pack(side='left'); self.btn(a,'Open folder',self.open_folder)
+        a=ttk.Frame(left); a.pack(fill='x',pady=6); ttk.Button(a,textvariable=self.fav_text,command=self.favorite).pack(side='left'); self.btn(a,'Open folder',self.open_folder); self.btn(a,'Collection stats…',lambda:collection(self))
+        extras=ttk.Frame(left); extras.pack(fill='x',pady=(0,6)); self.btn(extras,'Content search…',lambda:advanced(self,INDEX.with_name('content-index-v1.sqlite3'))); self.btn(extras,'IMD recovery…',lambda:recovery_dialog(self)); self.btn(extras,'DOS BACKUP…',lambda:backup_dialog(self))
         ttk.Label(right,textvariable=self.details,wraplength=650,justify='left').pack(anchor='w',fill='x',pady=(0,8))
         actions=ttk.Frame(right); actions.pack(fill='x',pady=(0,7)); self.btn(actions,'Launch DOSBox…',self.launch_dialog); self.btn(actions,'Quick launch',self.quick); self.btn(actions,'SHA-256',self.checksum); self.btn(actions,'C: workspace',lambda:self.open_path(WORK,create=True))
-        tabs=ttk.Notebook(right); tabs.pack(fill='both',expand=True); contents=ttk.Frame(tabs,padding=8); notes=ttk.Frame(tabs,padding=8); tabs.add(contents,text='Disk contents'); tabs.add(notes,text='Archive notes')
-        self.preview_status=tk.StringVar(value='Select a disk to browse'); ttk.Label(contents,textvariable=self.preview_status,wraplength=640).pack(anchor='w',pady=(0,6)); self.files=self.tree(contents,('size','type'),('Bytes','Type'),('Filename',)); self.files.column('#0',width=290); self.files.column('size',width=100,anchor='e'); self.files.column('type',width=80); self.files.bind('<Double-1>',lambda e:self.preview())
+        emulators=ttk.Frame(right); emulators.pack(fill='x',pady=(0,7)); self.btn(emulators,'86Box…',lambda:box86_dialog(self)); self.btn(emulators,'86Box quick',lambda:box86_dialog(self,quick=True)); self.btn(emulators,'Other emulator…',lambda:external_dialog(self)); self.btn(emulators,'Machine profiles…',lambda:machine_dialog(self))
+        tabs=ttk.Notebook(right); self.tabs=tabs; tabs.pack(fill='both',expand=True); contents=ttk.Frame(tabs,padding=8); notes=ttk.Frame(tabs,padding=8); tabs.add(contents,text='Disk contents'); self.contents_tab=contents; tabs.add(notes,text='Archive notes'); health=ttk.Frame(tabs,padding=8); tabs.add(health,text='Capture health'); self.health_tab=health; self.health=HealthPanel(self,health); self.health_dirty=True; tabs.bind('<<NotebookTabChanged>>',self.health_selected)
+        profilebar=ttk.Frame(contents); profilebar.pack(fill='x',pady=(0,6)); ttk.Label(profilebar,text='Filesystem profile:').pack(side='left'); self.profile=tk.StringVar(value='Auto'); self.profile_combo=ttk.Combobox(profilebar,textvariable=self.profile,values=self.profile_names,state='readonly',width=39); self.profile_combo.pack(side='left',fill='x',expand=True,padx=5); self.profile_combo.bind('<<ComboboxSelected>>',self.change_profile); self.btn(profilebar,'Custom…',self.custom_profiles); self.preview_status=tk.StringVar(value='Select a disk to browse'); ttk.Label(contents,textvariable=self.preview_status,wraplength=640).pack(anchor='w',pady=(0,6)); self.files=self.tree(contents,('size','type'),('Bytes','Type'),('Filename',)); self.files.column('#0',width=290); self.files.column('size',width=100,anchor='e'); self.files.column('type',width=80); self.files.bind('<Double-1>',lambda e:self.preview())
         f=ttk.Frame(contents); f.pack(fill='x',pady=(6,0)); self.btn(f,'View text',lambda:self.preview('text')); self.btn(f,'View hex',lambda:self.preview('hex')); self.btn(f,'Extract selected',lambda:self.extract(False)); self.btn(f,'Extract all',lambda:self.extract(True))
         ttk.Label(notes,text='Notes are stored separately from the archive.').pack(anchor='w'); self.notes=tk.Text(notes,wrap='word',undo=True,height=10); self.notes.pack(fill='both',expand=True,pady=6); self.notes.bind('<<Modified>>',self.note_changed); ttk.Button(notes,text='Save notes',command=self.save_note).pack(anchor='e')
-        foot=ttk.Frame(win,padding=(14,8)); foot.pack(fill='x'); ttk.Label(foot,textvariable=self.status).pack(side='left'); ttk.Label(foot,text='Original images are never mounted in DOSBox').pack(side='right')
+        foot=ttk.Frame(win,padding=(14,8)); foot.pack(fill='x'); ttk.Label(foot,textvariable=self.status).pack(side='left'); ttk.Label(foot,text='Launcher passes only working disk copies').pack(side='right')
         if initial: self.external.append(Path(initial).expanduser().resolve())
-        self.refresh(prefer=Path(initial).expanduser().resolve() if initial else None)
-        win.bind('<F5>',lambda e:self.refresh()); win.bind('<Control-f>',lambda e:q.winfo_children()[0].focus_set())
+        self.refresh(prefer=Path(initial).expanduser().resolve() if initial else Path(self.state['last_image']) if self.state.get('last_image') else None)
+        win.bind('<Control-Shift-B>',lambda e:box86_dialog(self,quick=True)); win.bind('<Control-Shift-F>',lambda e:self.find_files()); win.bind('<F5>',lambda e:self.refresh()); win.bind('<Control-f>',lambda e:q.winfo_children()[0].focus_set())
+    @staticmethod
+    def digest_file(p): return digest(p)
     def btn(self,parent,text,cmd):
         b=ttk.Button(parent,text=text,command=cmd); b.pack(side='left',padx=(0,5)); return b
     def tree(self,parent,columns,headers,first):
@@ -52,6 +66,8 @@ class App:
         scroll=ttk.Scrollbar(frame,orient='vertical',command=tree.yview); tree.configure(yscrollcommand=scroll.set); scroll.pack(side='right',fill='y'); tree.pack(side='left',fill='both',expand=True); return tree
     def save_state(self):
         self.state['root']=str(self.root)
+        self.state['geometry']=self.win.geometry()
+        if self.current: self.state['last_image']=str(self.current)
         try:
             STATE.parent.mkdir(parents=True,exist_ok=True); tmp=STATE.with_suffix('.tmp'); tmp.write_text(json.dumps(self.state,indent=2)); tmp.replace(STATE)
         except OSError as e: self.status.set('Could not save preferences: '+str(e))
@@ -94,20 +110,112 @@ class App:
     def select_disk(self,event=None):
         sel=self.disks.selection(); p=self.archive_ids.get(sel[0]) if sel else None
         if p!=self.current: self.show_disk(p)
+    def change_profile(self,event=None):
+        if not self.current: return
+        profiles=self.state.setdefault('filesystem_profiles',{})
+        if self.profile.get()=='Auto': profiles.pop(str(self.current),None)
+        else: profiles[str(self.current)]=self.profile.get()
+        self.save_state(); self.show_disk(self.current)
     def show_disk(self,p):
         self.save_note(); self.current=p; self.fs=None; self.entries=[]; self.file_ids={}; self.files.delete(*self.files.get_children()); self.note_id=str(p) if p else None; self.notes.delete('1.0','end'); self.notes.insert('1.0',self.state.get('notes',{}).get(self.note_id,'')); self.notes.edit_modified(False); self.note_dirty=False
         self.fav_text.set('★ Favorite' if str(p) in self.state.get('favorites',[]) else '☆ Favorite')
-        if not p: self.details.set('No disk selected'); self.preview_status.set('Select a disk image'); return
+        self.profile.set(self.state.get('filesystem_profiles',{}).get(str(p),'Auto')); self.profile_combo.configure(state='readonly' if p else 'disabled')
+        if not p: self.details.set('No disk selected'); self.preview_status.set('Select a disk image'); self.health_dirty=True; self.health_selected(); return
         try:
             siblings=list(p.parent.iterdir()); formats='  '.join(f'{ext.upper()}: {sum(x.is_file() and x.suffix.lower()=="."+ext for x in siblings)}' for ext in ('scp','imd','img','ima')); info=f'{p.name}  •  {p.stat().st_size:,} bytes\nFiles in archive folder: {formats}'
-            self.fs=FAT12(p); self.entries=list(self.fs.walk()); parents={'':''}
+            self.fs=open_fs(p,self.profile.get()); self.entries=list(self.fs.walk()); parents={'':''}
             for e in self.entries:
                 parent=e.path.rpartition('/')[0]; item=self.files.insert(parents[parent],'end',text=e.name,values=('' if e.directory else f'{e.size:,}','Folder' if e.directory else 'File')); self.file_ids[item]=e
                 if e.directory: parents[e.path]=item
-            self.details.set(info+f'\nFAT12 • {self.fs.heads} heads • {self.fs.spt} sectors/track'+(f' • Volume: {self.fs.label}' if self.fs.label else ''))
-            self.preview_status.set(f'{sum(not e.directory for e in self.entries)} files'+(' • WARNING: FAT copies differ; preview uses first FAT' if self.fs.fat_mismatch else ''))
+            self.details.set(info+'\n'+self.fs.format_name+(f' • Volume: {self.fs.label}' if self.fs.label else ''))
+            self.preview_status.set(f'{sum(not e.directory for e in self.entries)} files'+(' • '+self.fs.warning if self.fs.warning else ''))
         except (OSError,ValueError) as e:
-            self.fs=None; self.entries=[]; self.files.delete(*self.files.get_children()); self.file_ids={}; self.details.set(locals().get('info',str(p))); self.preview_status.set('Preview unavailable: '+str(e)+'. The disk can still be tried in DOSBox.')
+            self.fs=None; self.entries=[]; self.files.delete(*self.files.get_children()); self.file_ids={}; self.details.set(locals().get('info',str(p))); self.preview_status.set('Preview unavailable: '+str(e)+'. Choose a known profile if applicable; non-DOS disks may need a different emulator.')
+        self.health_dirty=True; self.health_selected()
+    def health_selected(self,event=None):
+        if self.health_dirty and self.tabs.select()==str(self.health_tab):
+            self.health_dirty=False; self.health.set_image(self.current)
+    def reveal_match(self, match):
+        if not match.image.is_file(): self.error('Image no longer exists; run search again.'); return False
+        if match.image not in self.images: self.external.append(match.image)
+        self.search.set(''); self.filter.set('All disks'); self.refresh(prefer=match.image)
+        if self.current != match.image: return False
+        for item, entry in self.file_ids.items():
+            if entry.path == match.path:
+                self.tabs.select(self.contents_tab)
+                parent=self.files.parent(item)
+                while parent:
+                    self.files.item(parent,open=True); parent=self.files.parent(parent)
+                self.files.selection_set(item); self.files.focus(item); self.files.see(item); self.win.lift(); return True
+        self.error('File no longer exists in this image or preview is unavailable. Search again.'); return False
+    def find_files(self):
+        if getattr(self,'search_window',None) and self.search_window.winfo_exists(): self.search_window.lift(); return
+        win=tk.Toplevel(self.win); self.search_window=win; win.title('Find files across archive'); win.geometry('930x560'); win.minsize(650,400)
+        frame=ttk.Frame(win,padding=12); frame.pack(fill='both',expand=True)
+        ttk.Label(frame,text='Search supported disk filesystems',style='Sub.TLabel').pack(anchor='w')
+        ttk.Label(frame,text='Case-insensitive filename, wildcard (*.BAS), or path (SUBDIR/*.DAT). All images in the current archive root are searched.').pack(anchor='w',pady=(4,8))
+        bar=ttk.Frame(frame); bar.pack(fill='x'); term=tk.StringVar(value=self.state.get('last_file_search','')); field=ttk.Entry(bar,textvariable=term); field.pack(side='left',fill='x',expand=True,padx=(0,6)); rebuild=tk.BooleanVar(); ttk.Checkbutton(bar,text='Rebuild index',variable=rebuild).pack(side='left');
+        progress=tk.StringVar(value='Enter a filename or pattern.'); ttk.Label(frame,textvariable=progress,wraplength=850).pack(anchor='w',pady=8)
+        result=self.tree(frame,('image','size'),('Disk image','Bytes'),('File path',)); result.column('#0',width=240); result.column('image',width=420); result.column('size',width=90,anchor='e')
+        bottom=ttk.Frame(frame); bottom.pack(fill='x',pady=8); records={}; errors=[]; events=queue.Queue(maxsize=64); cancel=threading.Event(); running=[False]; summary=[0,0,0,0,0]; root=self.root; external=tuple(self.external); limit=10000
+        def send(event):
+            while not cancel.is_set():
+                try: events.put(event,timeout=.1); return
+                except queue.Full: pass
+        def worker(query,force,profiles):
+            try:
+                # Refuse a user-configured cache that overlaps the archive tree.
+                if INDEX.resolve().is_relative_to(root): raise ValueError('Index cache must be outside archive root; change XDG_CACHE_HOME.')
+                images=list(dict.fromkeys(discover(root)+[p for p in external if p.is_file()]))
+                send(('total',len(images)))
+                with ArchiveIndex(INDEX) as index:
+                    for image in images:
+                        if cancel.is_set(): break
+                        scan=index.scan(image,query,force,profile=profiles.get(str(image),'Auto'))
+                        send(('scan',image,scan))
+            except (OSError,ValueError,sqlite3.Error) as exc: send(('error',str(exc)))
+            finally:
+                # Cancellation must still notify the UI, even if the queue filled.
+                while True:
+                    try: events.put(('done',),timeout=.1); break
+                    except queue.Full:
+                        if cancel.is_set() and not running[0]: break
+        def drain():
+            if not win.winfo_exists(): return
+            for _ in range(20):
+                try: event=events.get_nowait()
+                except queue.Empty: break
+                kind=event[0]
+                if kind=='total': summary[0]=event[1]
+                elif kind=='scan':
+                    _,image,scan=event; summary[1]+=1; summary[2]+=int(scan.cached); summary[3]+=int(bool(scan.error)); summary[4]+=len(scan.matches)
+                    if scan.error or scan.warning: errors.append(f'{image}: {scan.error or scan.warning}')
+                    label=str(image.relative_to(root)) if image.is_relative_to(root) else str(image)
+                    for match in scan.matches[:max(0,limit-len(records))]:
+                        item=result.insert('','end',text=match.path,values=(label,f'{match.size:,}')); records[item]=match
+                elif kind=='error': errors.append(event[1]); summary[3]+=1
+                elif kind=='done':
+                    running[0]=False; start_btn.configure(state='normal'); stop_btn.configure(state='disabled'); field.configure(state='normal'); warning_btn.configure(state='normal' if errors else 'disabled')
+                total,done,cached,skipped,hits=summary
+                prefix=('Searching' if running[0] else 'Stopped' if cancel.is_set() else 'Finished')
+                progress.set(f'{prefix}: {done}/{total} images • {cached} cached • {skipped} skipped/errors • {hits:,} matches'+(f' (first {limit:,} displayed)' if hits>limit else '')+(' • See scan report' if errors else ''))
+            if running[0]: win.after(60,drain)
+        def start():
+            query=term.get().strip()
+            if running[0] or not query: return
+            result.delete(*result.get_children()); records.clear(); errors.clear(); summary[:]=[0,0,0,0,0]; cancel.clear(); running[0]=True
+            self.state['last_file_search']=query; self.save_state(); start_btn.configure(state='disabled'); stop_btn.configure(state='normal'); field.configure(state='disabled'); warning_btn.configure(state='disabled'); progress.set('Discovering disk images…')
+            threading.Thread(target=worker,args=(query,rebuild.get(),dict(self.state.get('filesystem_profiles',{}))),daemon=True).start(); win.after(60,drain)
+        def reveal(preview=False):
+            sel=result.selection()
+            if sel and self.reveal_match(records[sel[0]]):
+                if preview: self.preview()
+        def report():
+            w=tk.Toplevel(win); w.title('Search scan report'); w.geometry('800x420'); t=tk.Text(w,wrap='word'); t.pack(fill='both',expand=True); t.insert('1.0','\n'.join(errors)); t.configure(state='disabled')
+        def close():
+            cancel.set(); running[0]=False; win.destroy()
+        start_btn=self.btn(bar,'Search',start); stop_btn=self.btn(bar,'Stop',cancel.set); stop_btn.configure(state='disabled'); self.btn(bottom,'Go to file',reveal); self.btn(bottom,'Preview file',lambda:reveal(True)); warning_btn=self.btn(bottom,'Scan report',report); warning_btn.configure(state='disabled'); self.btn(bottom,'Close',close)
+        field.bind('<Return>',lambda e:start()); result.bind('<Double-1>',lambda e:reveal() if result.identify_row(e.y) else None); win.protocol('WM_DELETE_WINDOW',close); field.focus_set()
     def selected_file(self):
         s=self.files.selection(); return self.file_ids.get(s[0]) if s else None
     def preview(self,mode=None):
@@ -131,7 +239,7 @@ class App:
     def open_path(self,p,create=False):
         try:
             if create: p.mkdir(parents=True,exist_ok=True)
-            subprocess.Popen(['xdg-open',str(p)])
+            open_host_path(p)
         except OSError as e: self.error(e)
     def open_folder(self):
         if self.current: self.open_path(self.current.parent)
@@ -142,6 +250,41 @@ class App:
             if not old: self.state['checksums'][key]=result; self.save_state()
             messagebox.showinfo('SHA-256',msg+'\n\n'+result,parent=self.win)
         except OSError as e: self.error(e)
+    def custom_profiles(self):
+        dlg=tk.Toplevel(self.win); dlg.title('Custom CP/M filesystem profiles'); dlg.transient(self.win); dlg.grab_set(); dlg.geometry('720x440'); frame=ttk.Frame(dlg,padding=14); frame.pack(fill='both',expand=True)
+        ttk.Label(frame,text='JSON object of named CP/M profiles. Tracks are flattened surface tracks; boot is reserved tracks; skew is sector interleave. Only use documented geometry. Restart to apply changes safely.',wraplength=680).pack(anchor='w')
+        editor=tk.Text(frame,height=12); editor.pack(fill='both',expand=True,pady=8); editor.insert('1.0',json.dumps(self.state.get('custom_cpm_profiles',{}),indent=2))
+        ttk.Label(frame,text='Example values: {"tracks": 77, "sectors": 26, "sector_size": 128, "boot": 2, "block": 1024, "entries": 64, "skew": 1}',wraplength=680).pack(anchor='w')
+        def save():
+            try:
+                values=json.loads(editor.get('1.0','end-1c'))
+                # Validate without changing the active profile dictionary during search.
+                configure_custom_cpm(values,apply=False)
+                self.state['custom_cpm_profiles']=values; self.save_state(); dlg.destroy(); messagebox.showinfo('Saved','Restart the explorer to load custom profiles.',parent=self.win)
+            except ValueError as e: messagebox.showerror('Invalid profile',str(e),parent=dlg)
+        ttk.Button(frame,text='Save',command=save).pack(side='right'); ttk.Button(frame,text='Cancel',command=dlg.destroy).pack(side='right',padx=6)
+    def emulator_settings(self):
+        current=self.state.get('emulator')
+        detected=emulator(current)
+        dlg=tk.Toplevel(self.win); dlg.title('DOSBox emulator settings'); dlg.transient(self.win); dlg.grab_set()
+        frame=ttk.Frame(dlg,padding=16); frame.pack(fill='both',expand=True)
+        value=tk.StringVar(value=current or '')
+        ttk.Label(frame,text='DOSBox executable (blank = automatic detection)').pack(anchor='w')
+        row=ttk.Frame(frame); row.pack(fill='x',pady=8)
+        ttk.Entry(row,textvariable=value,width=65).pack(side='left',fill='x',expand=True)
+        def browse():
+            selected=filedialog.askopenfilename(parent=dlg,title='Choose DOSBox executable',filetypes=[('Executable','*.exe'),('All files','*')] if os.name=='nt' else [('All files','*')])
+            if selected: value.set(selected)
+        self.btn(row,'Browse…',browse)
+        ttk.Label(frame,text='Currently detected: '+(detected or 'Not found'),wraplength=580).pack(anchor='w')
+        ttk.Label(frame,text='Browsing and extracting disk images does not require DOSBox.',wraplength=580).pack(anchor='w',pady=8)
+        def save():
+            path=value.get().strip()
+            if path and not emulator(path): messagebox.showerror('Invalid executable','Choose an existing DOSBox executable.',parent=dlg); return
+            if path: self.state['emulator']=str(Path(path).resolve())
+            else: self.state.pop('emulator',None)
+            self.save_state(); dlg.destroy()
+        ttk.Button(frame,text='Save',command=save).pack(side='right'); ttk.Button(frame,text='Cancel',command=dlg.destroy).pack(side='right',padx=6)
     def quick(self):
         if self.current: self.start([self.current],None,False,False,'auto','svga_s3',False)
     def launch_dialog(self):
@@ -168,12 +311,14 @@ class App:
             if self.start(images,b[0],boot.get(),workspace.get(),cycles.get(),machine.get(),preserve.get()): win.destroy()
         ttk.Button(frame,text='Launch DOSBox',command=go).pack(side='right'); ttk.Button(frame,text='Cancel',command=win.destroy).pack(side='right',padx=6)
     def start(self,images,b,boot,workspace,cycles,machine,preserve):
-        if self.session: self.status.set('A DOSBox session is already running'); return False
+        if self.session: self.status.set('An emulator session is already running'); return False
         s=None
         try:
             # Never mount an archive directory as C:, even if the archive root was changed.
             if workspace and (WORK.resolve().is_relative_to(self.root) or self.root.is_relative_to(WORK.resolve()) or any(Path(p).resolve().is_relative_to(WORK.resolve()) for p in images+([b] if b else []))): raise ValueError('C: workspace overlaps an archive location; disable C: for this session')
-            s=Session(images,b,WORK if workspace else None,boot,cycles,machine); self.before=[digest(p) for p in s.copies] if preserve else []; s.launch(); self.session=s; self.preserve=preserve; recent=self.state.setdefault('recent',[])
+            cmd=emulator(self.state.get('emulator'))
+            if not cmd: raise ValueError('DOSBox not found. Install DOSBox or DOSBox-X and choose its executable in Emulator settings.')
+            s=Session(images,b,WORK if workspace else None,boot,cycles,machine,command=cmd); self.before=[digest(p) for p in s.copies] if preserve else []; s.launch(); self.session=s; self.preserve=preserve; recent=self.state.setdefault('recent',[])
             for p in reversed(s.sources):
                 key=str(p)
                 if key in recent: recent.remove(key)
@@ -191,7 +336,7 @@ class App:
             if self.preserve:
                 for src,p,old in zip(s.sources,s.copies,self.before):
                     if digest(p)==old: continue
-                    target=filedialog.asksaveasfilename(parent=self.win,initialdir=HOME,initialfile=Path(src).stem+'-working.img',defaultextension='.img',title='Save modified working copy (Cancel to discard)')
+                    target=filedialog.asksaveasfilename(parent=self.win,initialdir=HOME,initialfile=Path(src).stem+'-working'+Path(src).suffix,defaultextension=Path(src).suffix,title='Save modified working copy (Cancel to discard)')
                     if target:
                         try:
                             target=Path(target).resolve();
@@ -199,10 +344,15 @@ class App:
                             exclusive_copy(p,target)
                         except (OSError,ValueError) as e: self.error(e)
         except OSError as e: self.error(e)
-        finally: s.cleanup(); self.session=None; self.status.set(f'DOSBox exited ({code}); temporary images removed'); self.win.lift()
+        finally:
+            try:
+                s.cleanup(); self.status.set(f'Emulator exited ({code}); temporary images removed')
+            except (OSError,ValueError) as e:
+                self.status.set('Emulator exited; VM cleanup needs attention'); self.error(e)
+            self.session=None; self.win.lift()
     def error(self,e): messagebox.showerror('Floppy Archive Explorer',str(e),parent=self.win)
     def close(self):
-        if self.session: messagebox.showinfo('DOSBox running','Exit DOSBox first so its temporary copies can be cleaned up.',parent=self.win); return
+        if self.session: messagebox.showinfo('Emulator running','Exit the emulator first so its temporary copies can be cleaned up.',parent=self.win); return
         self.save_note(); self.save_state(); self.win.destroy()
 
 def main():
