@@ -47,7 +47,7 @@ def main():
     install_files(Path(__file__).resolve().parent,app)
     menu=state.parent.parent/'Microsoft/Windows/Start Menu/Programs/Floppy Archive Explorer.lnk'
     shortcut(pythonw,app/'explorer.py',menu)
-    print('Installed Floppy Archive Explorer 0.11 in '+str(app))
+    print('Installed Floppy Archive Explorer 0.12 in '+str(app))
     print('Launch Floppy Archive Explorer from the Start menu.')
     if not find_emulator(): print('DOSBox not found. Browsing works without it. To launch DOS software, install DOSBox or DOSBox-X and use Emulator settings to select its executable.')
 
