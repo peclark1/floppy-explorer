@@ -1,6 +1,8 @@
 """Read-only FAT12 floppy reader. Never opens an image for writing."""
 from dataclasses import dataclass
 from pathlib import Path
+import os
+from platform_support import validate_windows_paths
 import struct
 
 class FATError(ValueError): pass
@@ -16,10 +18,14 @@ class Entry:
 
 class FAT12:
     def __init__(self, path):
-        path = Path(path)
-        if path.stat().st_size > 32 * 1024 * 1024:
-            raise FATError('Image too large for floppy preview')
-        self.data = path.read_bytes()
+        if isinstance(path, (bytes, bytearray)):
+            if len(path)>32*1024*1024: raise FATError('Image too large for floppy preview')
+            self.data = bytes(path)
+        else:
+            path = Path(path)
+            if path.stat().st_size > 32 * 1024 * 1024:
+                raise FATError('Image too large for floppy preview')
+            self.data = path.read_bytes()
         b = self.data
         if len(b) < 512: raise FATError('Image too short')
         u16 = lambda i: struct.unpack_from('<H', b, i)[0]
@@ -98,6 +104,8 @@ class FAT12:
     def extract(self, entries, destination):
         # Caller creates a fresh private extraction folder; never overwrite files.
         root=Path(destination).resolve()
+        entries=list(entries)
+        if os.name=='nt': validate_windows_paths(e.path for e in entries)
         for e in entries:
             target=root.joinpath(*e.path.split('/'))
             if not target.resolve().is_relative_to(root): raise FATError('Unsafe extraction path')
