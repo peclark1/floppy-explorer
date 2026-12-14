@@ -41,4 +41,27 @@ class Tests(unittest.TestCase):
     def test_boot_queue(self):
         with tempfile.TemporaryDirectory() as d:
             p=Path(d)/'a.img'; fixture(p); s=Session([p,p],boot=True,command=sys.executable); self.assertIn('boot ',s.config.read_text(encoding='mbcs' if os.name=='nt' else 'ascii')); self.assertNotIn('mount c',s.config.read_text(encoding='mbcs' if os.name=='nt' else 'ascii')); s.cleanup()
+class TreeviewStyleTests(unittest.TestCase):
+    def test_rows_follow_font_metrics_with_minimum_height(self):
+        from unittest.mock import Mock
+        from explorer import configure_treeview_rows
+
+        for font, linespace, height in (
+            ('TkDefaultFont', 16, 26),
+            ('TkDefaultFont', 24, 30),
+            ('TkDefaultFont', 37, 43),
+            ('CustomTreeFont', 32, 38),
+            ('', 20, 26),
+        ):
+            with self.subTest(font=font, linespace=linespace):
+                win, style = Mock(), Mock()
+                style.lookup.return_value = font
+                win.tk.call.return_value = linespace
+                configure_treeview_rows(win, style)
+                style.lookup.assert_called_once_with('Treeview', 'font')
+                win.tk.call.assert_called_once_with(
+                    'font', 'metrics', font or 'TkDefaultFont', '-linespace')
+                style.configure.assert_called_once_with('Treeview', rowheight=height)
+
+
 if __name__=='__main__': unittest.main()
