@@ -27,6 +27,13 @@ def digest(p):
 def discover(root):
     return sorted((p for p in root.rglob('*') if p.is_file() and p.suffix.lower() in ('.img','.ima')),key=lambda p:str(p).casefold()) if root.is_dir() else []
 
+def configure_treeview_rows(win, style):
+    """Size all Treeview rows using the active theme's actual font metrics."""
+    tree_font = style.lookup('Treeview', 'font') or 'TkDefaultFont'
+    linespace = int(win.tk.call('font', 'metrics', tree_font, '-linespace'))
+    style.configure('Treeview', rowheight=max(26, linespace + 6))
+
+
 class App:
     def __init__(self, win, root=None, initial=None):
         self.win=win; self.state=load_state(); self.root=Path(root or self.state.get('root',DEFAULT)).expanduser().resolve(); self.external=[]; self.images=[]; self.current=None; self.fs=None; self.entries=[]; self.session=None; self.note_id=None; self.note_dirty=False; self.archive_ids={}; self.file_ids={}
@@ -35,8 +42,8 @@ class App:
             names=configure_custom_cpm(self.state.get('custom_cpm_profiles',{})); self.profile_names=tuple(dict.fromkeys(PROFILES+names))
         except ValueError as exc: messagebox.showwarning('Custom CP/M profiles',str(exc),parent=win)
         self.search=tk.StringVar(); self.filter=tk.StringVar(value='All disks'); self.status=tk.StringVar(value='Ready'); self.path_text=tk.StringVar(value=str(self.root)); self.details=tk.StringVar(); self.fav_text=tk.StringVar(value='☆ Favorite'); self.save_changes=tk.BooleanVar(value=False)
-        win.title('Floppy Archive Explorer 0.11'); win.geometry(self.state.get('geometry','1180x760')); win.minsize(850,560); win.protocol('WM_DELETE_WINDOW',self.close)
-        style=ttk.Style(win); style.configure('Title.TLabel',font=('TkDefaultFont',17,'bold')); style.configure('Sub.TLabel',font=('TkDefaultFont',11,'bold')); style.configure('Treeview',rowheight=26)
+        win.title('Floppy Archive Explorer 0.12'); win.geometry(self.state.get('geometry','1180x760')); win.minsize(850,560); win.protocol('WM_DELETE_WINDOW',self.close)
+        style=ttk.Style(win); style.configure('Title.TLabel',font=('TkDefaultFont',17,'bold')); style.configure('Sub.TLabel',font=('TkDefaultFont',11,'bold')); configure_treeview_rows(win, style)
         top=ttk.Frame(win,padding=(14,10)); top.pack(fill='x'); ttk.Label(top,text='Floppy Archive Explorer',style='Title.TLabel').pack(side='left'); ttk.Button(top,text='Emulator settings…',command=self.emulator_settings).pack(side='right',padx=(10,0)); ttk.Label(top,text='Read-only archive browsing • disposable emulator images').pack(side='right')
         bar=ttk.Frame(win,padding=(14,0,14,10)); bar.pack(fill='x'); ttk.Label(bar,text='Archive:').pack(side='left'); ttk.Entry(bar,textvariable=self.path_text,state='readonly').pack(side='left',fill='x',expand=True,padx=6); self.btn(bar,'Change root',self.choose_root); self.btn(bar,'Open IMG…',self.open_image); self.btn(bar,'Refresh',self.refresh); self.btn(bar,'Find files…',self.find_files); self.btn(bar,'Archive management…',lambda:catalog_dialog(self))
         panes=ttk.Panedwindow(win,orient='horizontal'); panes.pack(fill='both',expand=True,padx=14)
