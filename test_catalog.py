@@ -18,7 +18,7 @@ class CatalogTests(unittest.TestCase):
             self.assertEqual([x[1] for x in r],['MATCH','MISMATCH','MISSING','ERROR','ERROR']); self.assertEqual((p/'SHA256SUMS').read_bytes(),before)
     def test_portable_metadata(self):
         with tempfile.TemporaryDirectory() as a,tempfile.TemporaryDirectory() as b:
-            a,b=Path(a),Path(b); p=a/'disk.img'; p.write_bytes(b'x'); q=b/'disk.img'; q.write_bytes(b'x'); s={'notes':{str(p):'note'},'favorites':[str(p)],'catalog_documents':{str(p):['label.jpg']},'catalog_packages':{'Test':{'root':str(a),'expected':2,'volumes':{'1':'disk.img'}}}}; obj=portable(a,s); target={'notes':{str(q):'local'}}; n,c=import_metadata(b,target,obj); self.assertEqual(target['notes'][str(q)],'local'); self.assertEqual(len(c),1); self.assertIn(str(q),target['favorites']); self.assertEqual(missing_volumes(b,target['catalog_packages']['Test']),[2]); self.assertEqual(target['catalog_documents'][str(q)],['label.jpg']); obj['images']['../escape.img']={}; before=json.dumps(target); self.assertRaises(ValueError,import_metadata,b,target,obj); self.assertEqual(json.dumps(target),before)
+            a,b=Path(a).resolve(),Path(b).resolve(); p=a/'disk.img'; p.write_bytes(b'x'); q=b/'disk.img'; q.write_bytes(b'x'); s={'notes':{str(p):'note'},'favorites':[str(p)],'catalog_documents':{str(p):['label.jpg']},'catalog_packages':{'Test':{'root':str(a),'expected':2,'volumes':{'1':'disk.img'}}}}; obj=portable(a,s); target={'notes':{str(q):'local'}}; n,c=import_metadata(b,target,obj); self.assertEqual(target['notes'][str(q)],'local'); self.assertEqual(len(c),1); self.assertIn(str(q),target['favorites']); self.assertEqual(missing_volumes(b,target['catalog_packages']['Test']),[2]); self.assertEqual(target['catalog_documents'][str(q)],['label.jpg']); obj['images']['../escape.img']={}; before=json.dumps(target); self.assertRaises(ValueError,import_metadata,b,target,obj); self.assertEqual(json.dumps(target),before)
     def test_no_overwrite(self):
         with tempfile.TemporaryDirectory() as a,tempfile.TemporaryDirectory() as b:
             out=Path(b)/'report.json'; write_new(a,out,b'original'); self.assertRaises(FileExistsError,write_new,a,out,b'new'); self.assertEqual(out.read_bytes(),b'original')
@@ -29,7 +29,7 @@ class MachineTests(unittest.TestCase):
         p=build_profile('AltairZ80 HDSK (SIMH)',2,boot=True); self.assertIn('attach hdsk1 {disk2}',p['script']); self.assertTrue(p['script'].endswith('boot hdsk0'))
     def test_persistent_workspace(self):
         with tempfile.TemporaryDirectory() as d,patch('emulator_profiles.executable',return_value='mame'):
-            root=Path(d)/'archive'; root.mkdir(); p=root/'disk.img'; p.write_bytes(b'original'); ws=Path(d)/'vm'; profile=build_profile('IBM PC 5150 (MAME)',1,workspace=str(ws)); s=ExternalSession([p],profile,root)
+            root=Path(d).resolve()/'archive'; root.mkdir(); p=root/'disk.img'; p.write_bytes(b'original'); ws=Path(d).resolve()/'vm'; profile=build_profile('IBM PC 5150 (MAME)',1,workspace=str(ws)); s=ExternalSession([p],profile,root)
             try:
                 self.assertIn(str(ws/'nvram'),s.argv); (ws/'nvram'/'state').write_bytes(b'persist'); self.assertNotIn(str(p),s.argv)
             finally:s.cleanup()
