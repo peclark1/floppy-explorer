@@ -1,4 +1,12 @@
-# Floppy Archive Explorer — 0.11
+# Floppy Archive Explorer — 0.12
+
+## v0.12 — restored release and display scaling
+
+This release restores the complete v0.11 development package to GitHub, preserving the existing archive management, historical filesystem and emulator features. Treeview rows now follow the active theme's actual font line height, with six pixels of padding and a minimum height of 26 pixels. This applies to the main disk and file lists and other dialogs using the shared Treeview style. No system-wide font or display settings need to be changed.
+
+The original v0.11 package passed all 62 unit tests on Ubuntu. The equivalent local row-height fix was confirmed visually on an Ubuntu iMac; the repository implementation adds a regression test. Other dialog dimensions are unchanged and live emulator compatibility is unchanged from v0.11.
+
+
 
 ## v0.10 / v0.11 — archive management and historical machine profiles
 
