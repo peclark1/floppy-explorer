@@ -46,7 +46,7 @@ class ProfilesTests(unittest.TestCase):
         finally: configure_custom_cpm({})
     def test_86box_persistent_vm_separation(self):
         with tempfile.TemporaryDirectory() as d, patch('emulator_profiles.executable',return_value='86Box'):
-            root=Path(d)/'archives'; root.mkdir(); p=root/'a.img'; p.write_bytes(b'x'); vm=Path(d)/'vm'; vm.mkdir()
+            root=Path(d).resolve()/'archives'; root.mkdir(); p=root/'a.img'; p.write_bytes(b'x'); vm=Path(d).resolve()/'vm'; vm.mkdir()
             cfg={'kind':'86Box','args':DEFAULTS['86Box'],'vm_dir':str(vm)}
             s=ExternalSession([p],cfg,root)
             try: self.assertEqual(s.argv,['86Box','-P',str(vm)]); self.assertFalse(s.copies[0].is_relative_to(vm))
