@@ -18,7 +18,7 @@ cdrom_01_type = test
 '''
 class BoxTests(unittest.TestCase):
     def setUp(self):
-        self.tmp=tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup); self.root=Path(self.tmp.name)
+        self.tmp=tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup); self.root=Path(self.tmp.name).resolve()
         self.vm=self.root/'Virtual Machines'/'IBM PCAT 5170'; self.vm.mkdir(parents=True); self.cfg=self.vm/'86box.cfg'; self.cfg.write_bytes(CFG.encode()); self.hdd=self.vm/'installed.vhd'; self.hdd.write_bytes(b'installed OS')
         self.archive=self.root/'archives'; self.archive.mkdir(); self.a=self.archive/'a.img'; self.a.write_bytes(bytes(360*1024)); self.b=self.archive/'b.img'; self.b.write_bytes(bytes(720*1024))
     def profile(self): return {'kind':'86Box','args':DEFAULTS['86Box'],'vm_dir':str(self.cfg),'auto_mount':True,'drive_types':['Auto','5.25" 720 KB']}
