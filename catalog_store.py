@@ -13,7 +13,7 @@ from uuid import uuid4
 
 from collections_model import SCHEMA, relative_name, uuid_string
 from groups import validate_group
-from boot_library import BOOT_SCHEMA, validate_library
+from boot_library import BOOT_SCHEMA, DIRECTORY_SCHEMA, validate_library
 
 
 CURRENT = 'catalog.json'
@@ -54,12 +54,14 @@ def empty_catalog(collection_id, name):
 
 def validate(data, collection_id=None):
     if (not isinstance(data, dict) or type(data.get('schema')) is not int
-            or data['schema'] not in (SCHEMA, BOOT_SCHEMA) or type(data.get('revision')) is not int
+            or data['schema'] not in (SCHEMA, BOOT_SCHEMA, DIRECTORY_SCHEMA) or type(data.get('revision')) is not int
             or data['revision'] < 0 or not isinstance(data.get('name'), str)
             or not data['name'].strip()):
         raise ValueError('Unsupported or invalid catalog')
-    if data['schema'] == BOOT_SCHEMA:
+    if data['schema'] >= BOOT_SCHEMA:
         validate_library(data)
+        if data['schema'] < DIRECTORY_SCHEMA and any(e['image']['kind'] == 'directory' for e in data['boot_disks'].values()):
+            raise ValueError('Directory boot disks require catalog schema 3')
     elif 'boot_disks' in data:
         raise ValueError('Boot disk definitions require catalog schema 2')
     identity = uuid_string(data.get('collection_id'))
