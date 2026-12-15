@@ -64,6 +64,30 @@ def drive_for(image,current,selection='Auto'):
     if current=='none': raise ValueError('Unknown image geometry; choose a drive type explicitly')
     return current
 
+
+# Known raw geometries: reject a mismatched explicit selection as well as Auto.
+# 720 KiB is ambiguous (3.5-inch DD or 5.25-inch QD), so accept either family.
+def validate_drive_geometry(image, selected, slot):
+    path = Path(image)
+    if path.suffix.lower() not in ('.img', '.ima'):
+        return
+    size = path.stat().st_size
+    dd525 = {'525_2dd', '525_2qd', '525_2hd', '525_2hd_dualrpm'}
+    hd35 = {'35_2hd', '35_2ed', '35_2hd_3mode', '35_2ed_dualrpm'}
+    supported = {
+        160: dd525 | {'525_1dd'}, 180: dd525 | {'525_1dd'},
+        320: dd525, 360: dd525,
+        720: hd35 | {'35_2dd', '525_2qd', '525_2hd', '525_2hd_dualrpm'},
+        1200: {'525_2hd', '525_2hd_dualrpm'},
+        1440: hd35, 2880: {'35_2ed', '35_2ed_dualrpm'},
+    }
+    allowed = supported.get(size // 1024) if size % 1024 == 0 else None
+    if allowed is not None and selected not in allowed:
+        raise ValueError(f'Drive {chr(65+slot)}: selected drive {selected} is incompatible with '
+                         f'the {size // 1024} KiB image. Select Auto or a compatible drive type '
+                         'and configure the corresponding VM hardware/BIOS settings.')
+
+
 def rewrite(text, updates=None, mounted=None):
     """Strip all floppy media paths/history, optionally replace specified keys. Leave other sections alone."""
     updates=dict(updates or {}); section=''; out=[]; inserted=False
@@ -161,9 +185,11 @@ class FloppyConfig:
                 if strict and current == 'none':
                     raise ValueError(f'Drive {chr(65+slot)}: is disabled. Configure a compatible floppy drive in 86Box first.')
                 selected = drive_for(path, current, selections[slot])
+                if strict:
+                    validate_drive_geometry(path, selected, slot)
                 if strict and selected != current:
                     raise ValueError(f'Drive {chr(65+slot)}: is not compatible with this image and selection. '
-                                     'Choose the configured drive type or configure compatible hardware in 86Box.')
+                                     'Configure compatible floppy hardware in 86Box, then retry with Auto.')
                 changes[k+'type'] = selected
                 changes[k+'fn'] = str(path).replace('\\','/') if os.name=='nt' else str(path)
                 if any(c in changes[k+'fn'] for c in '\r\n'):
