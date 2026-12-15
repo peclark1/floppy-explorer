@@ -260,3 +260,42 @@ class BrowserGUITests(unittest.TestCase):
         self.win.update()
         self.assertEqual(app.panes.sashpos(0), 380)
 
+    def test_emulator_settings_save_disables_86box_launch_prompt(self):
+        import json
+        from tkinter import ttk
+        from emulator_ui import box86_start, launch_confirmation_enabled
+        app = self.app
+        dialog = app.emulator_settings()
+        self.win.update()
+        def descendants(widget):
+            for child in widget.winfo_children():
+                yield child
+                yield from descendants(child)
+        checkbox = next(w for w in descendants(dialog)
+                        if isinstance(w, ttk.Checkbutton) and
+                        w['text'] == 'Confirm before launching an 86Box virtual machine')
+        self.assertTrue(checkbox.instate(['selected']))
+        checkbox.invoke()
+        self.assertFalse(checkbox.instate(['selected']))
+        save = next(w for w in descendants(dialog) if isinstance(w, ttk.Button) and w['text'] == 'Save')
+        save.invoke()
+        self.assertFalse(launch_confirmation_enabled(app))
+        persisted = app.preference_file.with_name('86box-launch-confirmation.json')
+        self.assertIs(json.loads(persisted.read_text())['confirm_86box_launch'], False)
+        app.state['confirm_86box_launch'] = True
+        app.save_state()
+        with patch('emulator_ui.messagebox.askokcancel') as prompt, \
+                patch('emulator_ui.ExternalSession'), \
+                patch.object(app.win, 'after'):
+            try:
+                self.assertTrue(box86_start(app, [app.current], {'kind': '86Box'}, False))
+                prompt.assert_not_called()
+            finally:
+                app.session = None
+        dialog = app.emulator_settings()
+        self.win.update()
+        checkbox = next(w for w in descendants(dialog) if isinstance(w, ttk.Checkbutton)
+                        and w['text'] == 'Confirm before launching an 86Box virtual machine')
+        self.assertFalse(checkbox.instate(['selected']))
+        dialog.destroy()
+
