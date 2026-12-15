@@ -84,3 +84,13 @@ before launching with two disks or a persistent hard disk. The archive and libra
 images are copied locally for use by the guest. Explorer’s startup prompt is a
 separate local setting and does not affect the VM lock. To persist the 86Box 6.0 quit
 setting, update the emulator’s **Preferences** and press **OK**.
+
+### Existing boot disk directories
+
+For a shared directory of user-owned DOS images, open **Boot disks → Choose directory…**
+on each updated computer and select the existing directory, for example
+`/mnt/hobby/Archiving Backups/BootDisks`. Confirm the schema 3 upgrade once on the
+first computer, then refresh the library on the other. No master images are copied.
+Both computers must run the directory-aware release before upgrading the catalog.
+The chosen directory is saved locally for each collection. Select a preferred boot disk
+if the default DOS 6.22 image is not appropriate for the chosen virtual machine.
