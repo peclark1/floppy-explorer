@@ -337,7 +337,7 @@ class CatalogStore:
                 raise CatalogConflict('A catalog already exists in this directory')
             return _publish(directory, data)
 
-    def commit(self, expected_revision, edit, *, prepare=None):
+    def commit(self, expected_revision, edit, *, prepare=None, finish=None):
         with _directory(self.path, self.shared) as directory, _write_lock(directory):
             snapshot = _snapshot(directory, self.identity)
             current = snapshot.data
@@ -364,7 +364,13 @@ class CatalogStore:
             if prepare:
                 prepare(directory)
             _reserve(directory, updated['revision'])
-            return _publish(directory, updated)
+            result = _publish(directory, updated)
+            if finish:
+                # Run post-publication cleanup while the writer lock is still held.
+                detail = finish()
+                if detail:
+                    result.detail = '; '.join(filter(None, (result.detail, detail)))
+            return result
 
     def recover(self, reviewed):
         """Restore a reviewed fallback revision, preserving the failed file for diagnosis."""
