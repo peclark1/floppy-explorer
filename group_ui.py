@@ -359,7 +359,10 @@ def rename_file_dialog(app, path):
         if outcome[0]:
             messagebox.showwarning('Rename file', outcome[0], parent=app.win)
 
-    app.ordered_catalog_write(work, done)
+    if reason := app.catalog_edit_error():
+        app.error(reason)
+    elif not app.ordered_catalog_write(work, done):
+        app.error('Another catalog operation is saving. Try again after it finishes.')
 
 
 def browser_menu(app, event):
