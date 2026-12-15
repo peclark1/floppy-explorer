@@ -64,7 +64,7 @@ def drive_for(image,current,selection='Auto'):
     if current=='none': raise ValueError('Unknown image geometry; choose a drive type explicitly')
     return current
 
-def rewrite(text, updates=None):
+def rewrite(text, updates=None, mounted=None):
     """Strip all floppy media paths/history, optionally replace specified keys. Leave other sections alone."""
     updates=dict(updates or {}); section=''; out=[]; inserted=False
     def insert():
@@ -77,7 +77,13 @@ def rewrite(text, updates=None):
             if section==SECTION.casefold(): insert()
             section=h[1].casefold(); out.append(line); continue
         m=KEY.match(line)
-        if m and MEDIA.fullmatch(m[1]): continue  # also remove legacy section paths
+        if m and MEDIA.fullmatch(m[1]):
+            key, value = m.groups()
+            disk = key.casefold().split('_')[1]
+            if mounted is None or (value and (str(value).replace('\\', '/').strip('"') in mounted
+                    or any(str(value).strip('"').endswith('/' + Path(path).name) for path in mounted)
+                    or (disk in mounted and ('image_history' in key.casefold() or key.casefold().endswith('_writeprot'))))):
+                continue
         if section==SECTION.casefold() and m and m[1].casefold() in updates: continue
         out.append(line)
     if section==SECTION.casefold(): insert()
@@ -93,28 +99,92 @@ def atomic_write(path, data):
     finally:
         if os.path.exists(name): os.unlink(name)
 
+def active_native_vm(vm):
+    """Recognize Linux 86Box processes launched with this explicit VM path."""
+    proc = Path('/proc')
+    if not proc.is_dir():
+        return False
+    for entry in proc.iterdir():
+        if not entry.name.isdecimal():
+            continue
+        try:
+            exe = (entry / 'exe').readlink().name.casefold()
+            if '86box' not in exe:
+                continue
+            command = (entry / 'cmdline').read_bytes().decode(errors='replace').split('\0')
+            cwd = (entry / 'cwd').resolve()
+            for value in command[1:]:
+                path = Path(value)
+                if value and (path.is_absolute() or path.name == '86box.cfg'):
+                    target = (cwd / path).resolve()
+                    if target in (vm, vm / '86box.cfg'):
+                        return True
+        except (OSError, ValueError):
+            continue
+    return False
+
+
 class FloppyConfig:
-    """Modify a stopped, dedicated VM. Backup remains if interrupted; never copy hard disks."""
-    def __init__(self, vm, copies, selections, check_bpb=False):
-        self.cfg=Path(vm)/'86box.cfg'; self.backup=self.cfg.with_name('86box.cfg.fae-backup'); self.active=False
-        if not self.cfg.is_file() or self.cfg.is_symlink(): raise ValueError('Select an existing VM with a regular 86box.cfg file')
-        if len(copies)>2: raise ValueError('Automatic 86Box mounting supports A: and B: only')
-        raw=self.cfg.read_bytes(); text=raw.decode('utf-8-sig'); old=fields(text); changes={}
-        for i,p in enumerate(copies,1):
-            k=f'fdd_{i:02d}_'; current=old.get((SECTION.casefold(),k+'type'),'525_2dd')
-            changes[k+'type']=drive_for(p,current,selections[i-1]); changes[k+'fn']=str(p).replace('\\','/') if os.name=='nt' else str(p)
-            if any(c in changes[k+'fn'] for c in '\r\n'): raise ValueError('Invalid image path')
-            changes[k+'check_bpb']='1' if check_bpb else '0'; changes[k+'turbo']='0'
-        # Exclusive backup doubles as an inter-explorer session lock. No stale auto overwrite.
+    """Write prepared floppy mounts under an exclusive VM backup lock."""
+    def __init__(self, vm, copies, selections, check_bpb=False, *, slots=None, strict=False, allow_empty=False):
+        vm = Path(vm).resolve()
+        self.cfg=vm/'86box.cfg'
+        self.backup=self.cfg.with_name('86box.cfg.fae-backup')
+        self.active=False
+        if active_native_vm(vm):
+            raise ValueError('This VM is already running in 86Box. Close it before launching.')
+        self.had_config = self.cfg.is_file()
+        if self.cfg.is_symlink() or (not self.had_config and (not allow_empty or self.cfg.exists())):
+            raise ValueError('Select an existing VM with a regular 86box.cfg file')
+        slots = list(range(len(copies))) if slots is None else slots
+        if len(slots) != len(copies) or len(set(slots)) != len(slots) or any(i not in (0, 1) for i in slots):
+            raise ValueError('Automatic 86Box mounting supports A: and B: only')
+        self.mounted = {str(p).replace('\\', '/') for p in copies}
+        # The backup is also the lock. Acquire it before reading the current config.
         try:
-            with self.backup.open('xb') as f: f.write(raw)
-        except FileExistsError: raise ValueError(f'VM is already in use or an earlier session was interrupted. Close 86Box and inspect {self.backup} before removing the backup.')
+            handle = self.backup.open('xb')
+        except FileExistsError:
+            raise ValueError(f'VM is already in use or an earlier session was interrupted. Close 86Box and inspect {self.backup} before removing the backup.') from None
         try:
-            atomic_write(self.cfg,rewrite(text,changes).encode('utf-8')); self.active=True
+            with handle:
+                raw = self.cfg.read_bytes() if self.had_config else b''
+                handle.write(raw)
+                handle.flush()
+                os.fsync(handle.fileno())
+            text = raw.decode('utf-8-sig')
+            old = fields(text)
+            changes = {}
+            for slot, path in zip(slots, copies):
+                number = f'{slot+1:02d}'
+                k = f'fdd_{number}_'
+                current = old.get((SECTION.casefold(),k+'type'),'525_2dd')
+                if strict and current == 'none':
+                    raise ValueError(f'Drive {chr(65+slot)}: is disabled. Configure a compatible floppy drive in 86Box first.')
+                selected = drive_for(path, current, selections[slot])
+                if strict and selected != current:
+                    raise ValueError(f'Drive {chr(65+slot)}: is not compatible with this image and selection. '
+                                     'Choose the configured drive type or configure compatible hardware in 86Box.')
+                changes[k+'type'] = selected
+                changes[k+'fn'] = str(path).replace('\\','/') if os.name=='nt' else str(path)
+                if any(c in changes[k+'fn'] for c in '\r\n'):
+                    raise ValueError('Invalid image path')
+                changes[k+'check_bpb'] = '1' if check_bpb else '0'
+                changes[k+'turbo'] = '0'
+                self.mounted.add(number)
+            if self.had_config or copies:
+                atomic_write(self.cfg, rewrite(text, changes).encode('utf-8'))
+            self.active=True
         except BaseException:
-            self.backup.unlink(); raise
-    def finish(self, launched):
-        if not self.active: return
-        if not launched: atomic_write(self.cfg,self.backup.read_bytes())
-        else: atomic_write(self.cfg,rewrite(read_cfg(self.cfg)).encode('utf-8'))
-        self.backup.unlink(); self.active=False
+            self.backup.unlink()
+            raise
+
+    def finish(self, launched, interrupted=False):
+        if not self.active:
+            return
+        if not launched and self.had_config:
+            atomic_write(self.cfg, self.backup.read_bytes())
+        elif launched and self.cfg.exists():
+            atomic_write(self.cfg, rewrite(read_cfg(self.cfg), mounted=self.mounted).encode('utf-8'))
+        if not interrupted:
+            self.backup.unlink()
+        self.active=False

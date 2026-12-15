@@ -4,12 +4,13 @@ import os
 from pathlib import Path
 import queue
 import threading
+from collections import Counter
 from uuid import uuid4
 
 from catalog import MEDIA
 from catalog_store import CatalogConflict, CatalogStore, check_implicit_local_media, empty_catalog
 from collections_model import Collection, lexical_absolute, relative_name
-from groups import group_members, group_title, matching_paths
+from groups import group_members, group_title, matching_paths, natural_key
 from historical import PROFILES, configure_custom_cpm
 
 
@@ -102,6 +103,7 @@ class CollectionBrowser:
 
     def use_collection(self, collection, initialize=False, prefer=None):
         self.generation += 1
+        self.rendered_view = None
         self.collection = collection
         self.root = collection.media_root
         self.path_text.set(f'{collection.name}  •  {self.root}')
@@ -201,13 +203,22 @@ class CollectionBrowser:
             widget.state(['!disabled'] if writable else ['disabled'])
         self.profile_combo.configure(state='readonly' if writable else 'disabled')
 
-    def apply_catalog(self, edit, *, base=None, done=None):
-        if not self.metadata_writable():
-            self.status.set('Catalog editing is unavailable. ' + self.catalog_detail)
+    def catalog_edit_error(self):
+        if self.metadata_writable():
+            return ''
+        if self.catalog_status == 'connected':
+            return 'Another catalog operation is still saving. Try again after it finishes.'
+        return 'Catalog editing is unavailable (' + self.catalog_status + '). ' + self.catalog_detail
+
+    def apply_catalog(self, edit, *, base=None, done=None, prepare=None):
+        reason = self.catalog_edit_error()
+        if reason:
+            self.status.set(reason)
+            self.error(reason)
             return False
         store = self.store
         revision = self.catalog_data['revision'] if base is None else base
-        return self.ordered_catalog_write(lambda: store.commit(revision, edit), done)
+        return self.ordered_catalog_write(lambda: store.commit(revision, edit, prepare=prepare) if prepare else store.commit(revision, edit), done)
 
     def ordered_catalog_write(self, work, done=None):
         def success(snapshot):
@@ -313,19 +324,60 @@ class CollectionBrowser:
         return list(dict.fromkeys(self.archive_ids[item] for item in self.disks.selection()
                                   if item in self.archive_ids))
 
+    def expanded_nodes(self, view=None):
+        index = self.state.setdefault('expanded_browser', {}).setdefault(self.collection.id, {})
+        return index.setdefault(view or self.view.get(), [])
+
+    def remember_tree(self, event=None):
+        if not hasattr(self, 'rendered_view'):
+            return
+        expanded = set(self.expanded_nodes(self.rendered_view))
+        for row, key in self.browser_nodes.items():
+            if self.disks.item(row, 'open'):
+                expanded.add(key)
+            else:
+                expanded.discard(key)
+        self.expanded_nodes(self.rendered_view)[:] = sorted(expanded)
+        self.state['browser_expansion_saved'] = True
+
+    def expand_all(self, expand):
+        for row in self.browser_nodes:
+            self.disks.item(row, open=expand)
+        if not expand:
+            self.expanded_nodes()[:] = []
+        self.remember_tree()
+        self.save_state()
+
+    def double_click_disk(self, event):
+        row = self.disks.identify_row(event.y)
+        if row in self.browser_nodes:
+            self.disks.item(row, open=not self.disks.item(row, 'open'))
+            self.remember_tree()
+            self.save_state()
+            return 'break'
+        if row in self.archive_ids and len(self.selected_disks()) == 1:
+            self.launch_dialog()
+
     def populate(self, prefer=None):
+        same_view = getattr(self, 'rendered_view', None) == self.view.get()
+        old_focus = self.disks.focus()
+        old_node = self.browser_nodes.get(old_focus) if same_view else None
+        old_group = self.row_groups.get(old_focus)
+        xscroll, yscroll = self.disks.xview()[0], self.disks.yview()[0]
         selected = set(self.selected_disks()) if prefer is None else {prefer}
+        selected_nodes = {self.browser_nodes[row] for row in self.disks.selection()
+                          if same_view and row in self.browser_nodes}
         active = prefer or self.current
-        old_nodes = {self.browser_nodes[item] for item in self.browser_nodes
-                     if self.disks.exists(item) and self.disks.item(item, 'open')}
-        old_group = self.row_groups.get(self.disks.focus())
+        view, mode, query = self.view.get(), self.filter.get(), self.search.get().strip().casefold()
+        old_nodes = set(self.expanded_nodes(view))
+        self.rendered_view = view
         self.disks.delete(*self.disks.get_children())
         self.archive_ids, self.browser_nodes, self.row_groups = {}, {}, {}
-        view, mode, query = self.view.get(), self.filter.get(), self.search.get().strip().casefold()
+        self.browser_labels = {}
         groups = self.catalog_data['groups']
         hits = matching_paths(groups, query) if query else set()
         recent = self.state.get('recent', [])
-        images = self.images
+        images = sorted(self.images, key=natural_key)
         if mode == 'Recent':
             images = sorted((path for path in images if str(path) in recent),
                             key=lambda path: recent.index(str(path)))
@@ -341,26 +393,41 @@ class CollectionBrowser:
 
         chosen, active_item, first = [], None, None
 
-        def insert_disk(parent, path, title, group=None):
+        def track(row, path, group=None):
             nonlocal active_item, first
+            self.archive_ids[row] = path
+            first = first or row
+            if path in selected and not any(self.archive_ids.get(item) == path for item in chosen):
+                chosen.append(row)
+            if path == active and (active_item is None or group == old_group):
+                active_item = row
+
+        def node(parent, title, key, open_by_default=False):
+            nonlocal active_item
+            row = self.disks.insert(parent, 'end', text=title, open=key in old_nodes or open_by_default)
+            self.browser_nodes[row] = key
+            self.browser_labels[row] = title
+            if key in selected_nodes:
+                chosen.append(row)
+            if key == old_node:
+                active_item = row
+            return row
+
+        def insert_disk(parent, path, title, group=None):
             available = path in self.inventory_sizes
             title = ('★ ' if self.disk_record(path).get('favorite') else '') + title
             value = f'{self.inventory_sizes[path]/1024:g} KiB' if available else 'Unavailable'
             item = self.disks.insert(parent, 'end', text=title, values=(value,),
                                      tags=() if available else ('review',))
+            self.browser_labels[item] = f'{title}\n{path}'
             if group:
                 self.row_groups[item] = group
             if available:
-                self.archive_ids[item] = path
-                first = first or item
-                if path in selected and not any(self.archive_ids[row] == path for row in chosen):
-                    chosen.append(item)
-                if path == active and (active_item is None or group == old_group):
-                    active_item = item
+                track(item, path, group)
 
         if view == 'Groups':
             grouped = set()
-            for key, group in sorted(groups.items(), key=lambda pair: pair[1]['name'].casefold()):
+            for key, group in sorted(groups.items(), key=lambda pair: natural_key(pair[1]['name'])):
                 group_match = bool(query and query in group['name'].casefold())
                 rows = []
                 for member in group_members(group):
@@ -375,9 +442,8 @@ class CollectionBrowser:
                         rows.append((member, path))
                 if not rows and (mode != 'All disks' or (query and not group_match)):
                     continue
-                node = self.disks.insert('', 'end', text=group_title(group),
-                                         open=key in old_nodes or group_match)
-                self.browser_nodes[node] = self.row_groups[node] = key
+                heading = node('', group_title(group), key, group_match)
+                self.row_groups[heading] = key
                 for member, path in rows:
                     title = path.name if path else 'Missing'
                     if member['role']:
@@ -385,31 +451,40 @@ class CollectionBrowser:
                     if member['number'] is not None:
                         title = f'Disk {member["number"]} — {title}'
                     if path:
-                        insert_disk(node, path, title, key)
+                        insert_disk(heading, path, title, key)
                     else:
-                        item = self.disks.insert(node, 'end', text=title, tags=('review',))
+                        item = self.disks.insert(heading, 'end', text=title, tags=('review',))
                         self.row_groups[item] = key
             ungrouped = [p for p in images if self.disk_key(p) not in grouped and visible(p, self.disk_key(p))]
             if ungrouped:
-                node = self.disks.insert('', 'end', text='Ungrouped disks', open=True)
+                heading = node('', 'Ungrouped disks', ':ungrouped', not self.state.get('browser_expansion_saved'))
                 for path in ungrouped:
-                    insert_disk(node, path, self.disk_key(path) or str(path))
+                    insert_disk(heading, path, self.disk_key(path) or str(path))
         else:
             folders = {}
-            for path in sorted(images, key=lambda p: str(p).casefold()) if mode != 'Recent' else images:
+            counts = Counter(path.parent for path in self.images)
+            paths = [path for path in images if visible(path, self.disk_key(path))]
+            ancestor_folders = {parent for path in self.images if path.is_relative_to(self.root)
+                                for parent in path.parent.parents if parent.is_relative_to(self.root)}
+            for path in paths:
                 key = self.disk_key(path)
-                if not visible(path, key):
-                    continue
                 parent = ''
                 if view == 'Folders' and key:
                     parts = key.split('/')
                     for index, segment in enumerate(parts[:-1], 1):
                         folder = '/'.join(parts[:index])
                         if folder not in folders:
-                            folders[folder] = self.disks.insert(parent, 'end', text=segment,
-                                                               open=folder in old_nodes)
-                            self.browser_nodes[folders[folder]] = folder
+                            heading = node(parent, segment, folder)
+                            folders[folder] = heading
+                            self.browser_labels[heading] = str(self.root.joinpath(*parts[:index]))
+                            if index == len(parts) - 1 and counts[path.parent] == 1:
+                                track(heading, path)
+                                self.browser_labels[heading] += f'\nDisk image: {path.name}'
+                                self.disks.set(heading, 'size', f'{self.inventory_sizes[path]/1024:g} KiB')
                         parent = folders[folder]
+                if (parent and self.state.get('compact_capture_folders')
+                        and counts[path.parent] == 1 and path.parent not in ancestor_folders):
+                    continue
                 insert_disk(parent, path, path.name if parent else key or str(path))
 
         if active_item and not chosen:
@@ -420,10 +495,14 @@ class CollectionBrowser:
             item = active_item if active_item in chosen else chosen[0]
             self.disks.selection_set(chosen)
             self.disks.focus(item)
-            self.disks.see(item)
             self.select_disk()
+            if not same_view or prefer is not None or not selected:
+                self.disks.see(item)
         elif self.current:
             self.show_disk(None)
+        if same_view and prefer is None:
+            self.disks.xview_moveto(xscroll)
+            self.disks.yview_moveto(yscroll)
         self.status.set(f'{len(set(self.archive_ids.values()))} disks shown / {len(self.images)} browseable images')
 
     def select_disk(self, event=None):

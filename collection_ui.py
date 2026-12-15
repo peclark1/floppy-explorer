@@ -6,6 +6,7 @@ from uuid import uuid4
 
 from catalog_store import CatalogStore
 from collections_model import Collection, lexical_absolute
+from dialog_layout import dialog_layout
 from migration import legacy_preview, portable_preview, read_document
 
 
@@ -14,8 +15,7 @@ def collection_settings(app):
     win.title('Collections')
     win.transient(app.win)
     win.grab_set()
-    frame = ttk.Frame(win, padding=14)
-    frame.pack(fill='both', expand=True)
+    frame, footer = dialog_layout(win)
     frame.columnconfigure(1, weight=1)
     records = app.state['collections']
     identities = list(records)
@@ -122,8 +122,7 @@ def collection_settings(app):
         detail.set('Connecting to catalog…')
         app.background('collection-settings', work, connected, failed)
 
-    buttons = ttk.Frame(frame)
-    buttons.grid(row=6, column=0, columnspan=3, sticky='ew')
+    buttons = footer
     app.btn(buttons, 'New settings', new_local)
     app.btn(buttons, 'Open / switch', connect)
     app.btn(buttons, 'Create catalog', lambda: connect(True))
@@ -213,6 +212,10 @@ def migration_dialog(app, *, legacy=False, parent=None):
         text = 'Apply the additions shown in this preview? Conflicting and unresolved records will remain in the source file.'
         if messagebox.askyesno('Apply reviewed additions', text, parent=win):
             data = result.data
+            if data['schema'] > current['schema']:
+                from boot_ui import approve_upgrade
+                if not approve_upgrade(app, win):
+                    return
             app.apply_catalog(lambda document: document.update(data), base=current['revision'],
                               done=lambda: win.destroy() if win.winfo_exists() else None)
 

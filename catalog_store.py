@@ -13,6 +13,7 @@ from uuid import uuid4
 
 from collections_model import SCHEMA, relative_name, uuid_string
 from groups import validate_group
+from boot_library import BOOT_SCHEMA, validate_library
 
 
 CURRENT = 'catalog.json'
@@ -53,10 +54,14 @@ def empty_catalog(collection_id, name):
 
 def validate(data, collection_id=None):
     if (not isinstance(data, dict) or type(data.get('schema')) is not int
-            or data['schema'] != SCHEMA or type(data.get('revision')) is not int
+            or data['schema'] not in (SCHEMA, BOOT_SCHEMA) or type(data.get('revision')) is not int
             or data['revision'] < 0 or not isinstance(data.get('name'), str)
             or not data['name'].strip()):
         raise ValueError('Unsupported or invalid catalog')
+    if data['schema'] == BOOT_SCHEMA:
+        validate_library(data)
+    elif 'boot_disks' in data:
+        raise ValueError('Boot disk definitions require catalog schema 2')
     identity = uuid_string(data.get('collection_id'))
     if collection_id is not None and identity != collection_id:
         raise CatalogConflict('The directory contains a different collection UUID')
@@ -332,7 +337,7 @@ class CatalogStore:
                 raise CatalogConflict('A catalog already exists in this directory')
             return _publish(directory, data)
 
-    def commit(self, expected_revision, edit):
+    def commit(self, expected_revision, edit, *, prepare=None):
         with _directory(self.path, self.shared) as directory, _write_lock(directory):
             snapshot = _snapshot(directory, self.identity)
             current = snapshot.data
@@ -344,6 +349,8 @@ class CatalogStore:
             edit(updated)
             if updated == current:
                 return snapshot
+            if updated['schema'] < current['schema']:
+                raise CatalogConflict('Catalog schema cannot be downgraded')
             updated['revision'] = current['revision'] + 1
             validate(updated, current['collection_id'])
             backup = _revision_name(current['revision'])
@@ -354,6 +361,8 @@ class CatalogStore:
             else:
                 if existing != current:
                     raise CatalogConflict('Stored revision history differs from the current catalog')
+            if prepare:
+                prepare(directory)
             _reserve(directory, updated['revision'])
             return _publish(directory, updated)
 

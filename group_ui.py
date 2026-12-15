@@ -4,12 +4,13 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
-from groups import GROUP_FIELDS, group_title, new_group, validate_group
+from groups import GROUP_FIELDS, group_title, natural_key, new_group, validate_group
+from dialog_layout import dialog_layout, show_modal
 
 
 def choose_group(app, parent, action, allowed=None):
     choices = sorted(((key, group) for key, group in app.catalog_data['groups'].items()
-                      if allowed is None or key in allowed), key=lambda item: item[1]['name'].casefold())
+                      if allowed is None or key in allowed), key=lambda item: natural_key(item[1]['name']))
     if not choices:
         messagebox.showinfo('Disk groups', 'No matching groups.', parent=parent)
         return
@@ -57,17 +58,17 @@ def delete_group(app, key, parent):
 
 def edit_group(app, parent=None, key=None, paths=(), focus_path=None):
     parent = parent or app.win
+    if key and key not in app.catalog_data['groups']:
+        app.error('The selected group no longer exists. Refresh the catalog and select it again.')
+        return
     base = app.catalog_data['revision']
     group = deepcopy(app.catalog_data['groups'][key]) if key else new_group('', paths)
     win = tk.Toplevel(parent)
     win.title('Edit disk group' if key else 'Create disk group')
     win.transient(parent)
     previous_grab = parent.grab_current()
-    win.grab_set()
     generation = app.generation
-    win.geometry('820x620')
-    frame = ttk.Frame(win, padding=12)
-    frame.pack(fill='both', expand=True)
+    frame, footer = dialog_layout(win)
     fields = ttk.Frame(frame)
     fields.pack(fill='x')
     properties = {}
@@ -181,11 +182,12 @@ def edit_group(app, parent=None, key=None, paths=(), focus_path=None):
                           ('Number / role…', edit_member), ('Remove', remove),
                           ('Move up', lambda: move(-1)), ('Move down', lambda: move(1))):
         app.btn(actions, text, command)
-    ttk.Button(frame, text='Save group', command=save).pack(side='right', padx=5)
-    ttk.Button(frame, text='Close', command=close).pack(side='right')
+    ttk.Button(footer, text='Save group', command=save).pack(side='right', padx=5)
+    ttk.Button(footer, text='Close', command=close).pack(side='right')
     tree.bind('<Double-1>', edit_member)
     refresh(next((index for index, member in enumerate(members)
                   if focus_path is not None and member['path'] == focus_path), None))
+    show_modal(win, parent, next(widget for widget in fields.winfo_children() if isinstance(widget, ttk.Entry)))
     return win
 
 
@@ -200,11 +202,23 @@ def browser_menu(app, event):
     selected = set(paths)
     groups = app.catalog_data['groups']
     key = app.row_groups.get(row)
-    writable = app.metadata_writable()
+    if key is None and paths:
+        candidates = [identifier for identifier, group in groups.items()
+                      if selected <= {member['path'] for member in group['members']}]
+        if len(candidates) == 1:
+            key = candidates[0]
     menu = tk.Menu(app.win, tearoff=False)
 
-    def command(label, call, enabled=True):
-        menu.add_command(label=label, command=call, state='normal' if enabled else 'disabled')
+    def command(label, call, enabled=True, edit=False):
+        def run():
+            if edit and (reason := app.catalog_edit_error()):
+                app.error(reason)
+            elif edit and key is not None and key not in app.catalog_data['groups']:
+                app.error('The selected group was removed. Select a group and try again.')
+            else:
+                call()
+        menu.add_command(label=label, command=lambda: app.win.after_idle(run),
+                         state='normal' if enabled else 'disabled')
 
     def add(target):
         group = deepcopy(app.catalog_data['groups'][target])
@@ -213,12 +227,12 @@ def browser_menu(app, event):
         save_group(app, group, app.catalog_data['revision'])
 
     def remove():
-        group = deepcopy(groups[key])
+        group = deepcopy(app.catalog_data['groups'][key])
         group['members'] = [member for member in group['members'] if member['path'] not in selected]
         save_group(app, group, app.catalog_data['revision'])
 
-    def rename():
-        group = deepcopy(groups[key])
+    def rename(target):
+        group = deepcopy(app.catalog_data['groups'][target])
         base = app.catalog_data['revision']
         name = simpledialog.askstring('Rename group', 'Group name', initialvalue=group['name'], parent=app.win)
         if name and name.strip():
@@ -227,6 +241,12 @@ def browser_menu(app, event):
 
     related = {key for key, group in groups.items() if any(member['path'] in selected
                                                           for member in group['members'])}
+
+    def target_group(action):
+        if key is not None:
+            action(key)
+        elif related:
+            choose_group(app, app.win, action, related)
 
     def reveal(target):
         app.view.set('Groups')
@@ -242,16 +262,26 @@ def browser_menu(app, event):
         app.tabs.select(1)
         app.notes.focus_set()
 
-    command('Create group from selected disks…', lambda: edit_group(app, paths=paths), writable and bool(paths))
-    command('Add to existing group…', lambda: choose_group(app, app.win, add), writable and bool(paths and groups))
-    command('Remove from selected group', remove, writable and bool(key in related))
-    command('Set disk number and role…', lambda: edit_group(app, key=key, focus_path=app.disk_key(app.current)), writable and key is not None)
+    command('Create group from selected disks…', lambda: edit_group(app, paths=paths), bool(paths), edit=True)
+    command('Add to existing group…', lambda: choose_group(app, app.win, add), bool(paths and groups), edit=True)
+    command('Remove from selected group', remove, bool(key in related), edit=True)
+    command('Set disk number and role…', lambda: target_group(lambda target: edit_group(app, key=target, focus_path=app.disk_key(app.current))), bool(key or related), edit=True)
     command('View related disks…', lambda: choose_group(app, app.win, reveal, related), bool(related))
     menu.add_separator()
-    command('Edit group properties…', lambda: edit_group(app, key=key), writable and key is not None)
-    command('Rename group…', rename, writable and key is not None)
-    command('Delete group…', lambda: delete_group(app, key, app.win), writable and key is not None)
+    command('Edit group properties…', lambda: target_group(lambda target: edit_group(app, key=target, focus_path=app.disk_key(app.current))), bool(key or related), edit=True)
+    command('Rename group…', lambda: target_group(rename), bool(key or related), edit=True)
+    command('Delete group…', lambda: delete_group(app, key, app.win), key is not None, edit=True)
     command('Edit disk notes', edit_notes, bool(app.current) and str(app.notes['state']) == 'normal')
+    if paths:
+        from boot_ui import boot_editor
+        command('Add to boot disk library…', lambda: boot_editor(app, archive=paths[0]), len(paths) == 1, edit=True)
+    menu.add_separator()
+    command('Expand all', lambda: app.expand_all(True))
+    command('Collapse all', lambda: app.expand_all(False))
+    previous = getattr(app, '_disk_menu', None)
+    if previous:
+        previous.destroy()
+    app._disk_menu = menu
     app.appearance.paint(menu)
     try:
         menu.tk_popup(event.x_root if mouse else app.disks.winfo_rootx()+20,
