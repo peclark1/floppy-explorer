@@ -139,7 +139,7 @@ def box86_start(app, images, profile, preserve=True, parent=None):
 def box86_dialog(app, quick=False, *, first=None):
     from boot_library import assignment, entry_path, preferred_boot_id
     from boot_ui import library_picker
-    from box86 import discover_vms, vm_directory, DRIVES, fields, read_cfg, drive_for, SECTION
+    from box86 import discover_vms, vm_directory, DRIVES, fields, read_cfg, drive_for, validate_drive_geometry, SECTION
     first = first or app.current
     if app.session or not first:
         return
@@ -306,6 +306,8 @@ def box86_dialog(app, quick=False, *, first=None):
                 configured = config.get((SECTION.casefold(), f'fdd_{index+1:02d}_type'),
                                         '525_2dd')
                 selected = drive_for(disk, configured, types[index].get())
+                if library:
+                    validate_drive_geometry(disk, selected, index)
                 result.append(f'{chr(65+index)}: {selected}' + (' (drive change)' if selected != configured else ''))
             status.set(' · '.join(result))
         except (OSError, ValueError) as error:
@@ -361,10 +363,6 @@ def box86_dialog(app, quick=False, *, first=None):
                            strict_drives=method.get() == 'Boot from library',
                            additional_disk=additional, global_config=globals_path.get().strip(),
                            no_exit_confirmation=no_exit.get())
-            if entry and entry.get('drive_type'):
-                slot = 1 if swap.get() else 0
-                if profile['drive_types'][slot] == 'Auto':
-                    profile['drive_types'][slot] = entry['drive_type']
             if run and not launch_slots(drives, profile, dlg):
                 return
             profiles['86Box'] = profile
