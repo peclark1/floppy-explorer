@@ -18,6 +18,8 @@ from groups import validate_group
 CURRENT = 'catalog.json'
 LOCK = 'catalog.lock'
 REVISION = re.compile(r'catalog\.([0-9]{12,})\.json')
+RESERVATION = re.compile(r'catalog\.([0-9]{12,})\.rev')
+PENDING = 'A newer revision is reserved but not visible yet'
 IMAGE_FIELDS = {'notes', 'favorite', 'filesystem_profiles', 'checksums', 'hashes',
                 'catalog_documents', 'research', 'emulator'}
 SECTIONS = ('images', 'groups', 'custom_cpm_profiles')
@@ -86,7 +88,7 @@ def _mount_field(field):
     return re.sub(r'\\([0-7]{3})', lambda match: chr(int(match[1], 8)), field)
 
 
-def _check_linux_mount(path, shared):
+def _check_linux_mount(path, shared, writing=True):
     with open('/proc/self/mountinfo', encoding='utf-8', errors='surrogateescape') as stream:
         mounts = []
         for line in stream:
@@ -105,9 +107,15 @@ def _check_linux_mount(path, shared):
         raise CatalogUnavailable('Shared catalog requires a mounted SMB directory')
     if smb and not shared:
         raise CatalogUnavailable('Use shared catalog mode for a catalog on SMB')
-    if shared and {'nobrl', 'cache=loose'} & set(filesystem[2].split(',')):
-        raise CatalogUnavailable('SMB must support server byte locks and coherent caching')
-    return fields[2]
+    options = set(filesystem[2].split(','))
+    if shared and 'cache=loose' in options:
+        raise CatalogUnavailable('SMB catalog requires coherent caching; cache=loose is unsupported')
+    limit = ''
+    if shared and 'nobrl' in options:
+        limit = 'SMB mount disables server byte-range locks (nobrl)'
+        if writing:
+            raise CatalogUnavailable(limit)
+    return fields[2], limit
 
 
 def check_implicit_local_media(path):
@@ -126,13 +134,15 @@ def _check_windows_mount(path, shared):
 
 
 @contextmanager
-def _directory(path, shared):
+def _directory(path, shared, *, writing=True, read_limits=None):
     # Resolving/statting the configured directory triggers systemd automount.
     resolved = path.resolve(strict=True)
     if not resolved.is_dir():
         raise CatalogUnavailable('Catalog location is not a directory')
     if sys.platform.startswith('linux'):
-        device = _check_linux_mount(resolved, shared)
+        device, limit = _check_linux_mount(resolved, shared, writing)
+        if limit and read_limits is not None:
+            read_limits.append(limit)
         flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
         fd = os.open(resolved, flags)
         try:
@@ -175,6 +185,25 @@ def _read(directory, name, identity):
 
 def _revision_name(revision):
     return f'catalog.{revision:012d}.json'
+
+
+def _reservation_name(revision):
+    return f'catalog.{revision:012d}.rev'
+
+
+def _reserve(directory, revision):
+    # SMB CREATE with exclusive disposition checks the server namespace even if
+    # this client still holds a stale cached version of catalog.json.
+    target = directory / _reservation_name(revision)
+    try:
+        fd = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o660)
+    except FileExistsError as error:
+        raise CatalogConflict('A newer catalog revision is already reserved. Refresh and retry.') from error
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    _sync_directory(directory)
 
 
 def _sync_directory(directory):
@@ -233,7 +262,7 @@ def _write_lock(directory):
             os.close(fd)
 
 
-def _previous(directory, identity):
+def _latest_revision(directory, identity):
     names = [entry.name for entry in directory.iterdir() if REVISION.fullmatch(entry.name)]
     for name in sorted(names, key=lambda item: int(REVISION.fullmatch(item)[1]), reverse=True):
         try:
@@ -248,18 +277,36 @@ def _previous(directory, identity):
 
 
 def _snapshot(directory, identity):
+    latest = _latest_revision(directory, identity)
     try:
         data = _read(directory, CURRENT, identity)
     except CatalogConflict:
         raise
     except (FileNotFoundError, ValueError) as error:
-        previous = _previous(directory, identity)
-        if previous is None:
+        if latest is None:
             raise
-        return Snapshot(previous, 'recovery', str(error))
+        return Snapshot(latest, 'recovery', str(error))
+    if latest is not None:
+        if latest['revision'] == data['revision'] and latest != data:
+            raise CatalogConflict('The catalog differs from its retained revision')
+        if latest['revision'] > data['revision']:
+            data = latest
+    if (directory / _reservation_name(data['revision'] + 1)).exists():
+        return Snapshot(data, 'recovery', PENDING)
     status = 'connected' if os.access(directory, os.W_OK) and (
         not (directory / LOCK).exists() or os.access(directory / LOCK, os.W_OK)) else 'read-only'
     return Snapshot(data, status)
+
+
+def _publish(directory, data):
+    # The immutable revision is the commit point. Other SMB clients can open its
+    # new name even when they still have a cached handle to the convenience copy.
+    _replace(directory, _revision_name(data['revision']), data)
+    try:
+        _replace(directory, CURRENT, data)
+    except OSError as error:
+        return Snapshot(data, 'connected', 'Revision published; catalog.json update failed: ' + str(error))
+    return Snapshot(data)
 
 
 class CatalogStore:
@@ -269,16 +316,21 @@ class CatalogStore:
         self.identity = identity
 
     def open(self):
-        with _directory(self.path, self.shared) as directory:
-            return _snapshot(directory, self.identity)
+        limits = []
+        with _directory(self.path, self.shared, writing=False, read_limits=limits) as directory:
+            snapshot = _snapshot(directory, self.identity)
+            if limits and snapshot.status != 'recovery':
+                snapshot.status = 'read-only'
+                snapshot.detail = limits[0]
+            return snapshot
 
     def create(self, identity, name):
         data = validate(empty_catalog(identity, name), self.identity)
         with _directory(self.path, self.shared) as directory, _write_lock(directory):
-            if (directory / CURRENT).exists() or any(REVISION.fullmatch(p.name) for p in directory.iterdir()):
+            if (directory / CURRENT).exists() or any(
+                    REVISION.fullmatch(p.name) or RESERVATION.fullmatch(p.name) for p in directory.iterdir()):
                 raise CatalogConflict('A catalog already exists in this directory')
-            _replace(directory, CURRENT, data)
-        return Snapshot(data)
+            return _publish(directory, data)
 
     def commit(self, expected_revision, edit):
         with _directory(self.path, self.shared) as directory, _write_lock(directory):
@@ -302,8 +354,8 @@ class CatalogStore:
             else:
                 if existing != current:
                     raise CatalogConflict('Stored revision history differs from the current catalog')
-            _replace(directory, CURRENT, updated)
-            return Snapshot(updated)
+            _reserve(directory, updated['revision'])
+            return _publish(directory, updated)
 
     def recover(self, reviewed):
         """Restore a reviewed fallback revision, preserving the failed file for diagnosis."""
@@ -311,14 +363,17 @@ class CatalogStore:
             snapshot = _snapshot(directory, self.identity)
             if snapshot.status != 'recovery' or snapshot.data != reviewed:
                 raise CatalogConflict('Recovery candidate changed. Review the latest catalog.')
+            if self.shared and snapshot.detail == PENDING:
+                raise CatalogConflict('Wait for the reserved revision to become visible. If it stays pending, '
+                                      'review the latest files directly on the server before recovering.')
             try:
                 os.replace(directory / CURRENT, directory / ('catalog-damaged-' + uuid4().hex + '.json'))
             except FileNotFoundError:
                 pass
             # Reuse neither an existing history number nor the likely failed next revision.
             revisions = [int(match[1]) for p in directory.iterdir()
-                         if (match := REVISION.fullmatch(p.name))]
+                         if (match := REVISION.fullmatch(p.name) or RESERVATION.fullmatch(p.name))]
             data = deepcopy(reviewed)
-            data['revision'] = max([reviewed['revision'], *revisions]) + 2
-            _replace(directory, CURRENT, data)
-            return Snapshot(data)
+            data['revision'] = max([reviewed['revision'] + 1, *revisions]) + 1
+            _reserve(directory, data['revision'])
+            return _publish(directory, data)

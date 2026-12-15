@@ -1,4 +1,5 @@
 """Tk controller for collection connections and the disk browser."""
+import json
 import os
 from pathlib import Path
 import queue
@@ -22,7 +23,18 @@ def inventory(collection, external=()):
         if Path(error.filename) == root:
             raise error
 
-    for folder, dirs, files in os.walk(root, onerror=walk_error, followlinks=False):
+    for folder, _, files in os.walk(root, onerror=walk_error, followlinks=False):
+        label = ''
+        if 'archive.json' in files:
+            manifest = Path(folder) / 'archive.json'
+            try:
+                collection.identity(manifest)
+                with manifest.open('rb') as stream:
+                    content = stream.read(2_000_001)
+                if len(content) <= 2_000_000:
+                    label = str(json.loads(content.decode('utf-8-sig')).get('label', ''))
+            except (OSError, ValueError, AttributeError):
+                pass
         for name in files:
             path = Path(folder) / name
             if path.suffix.lower() not in MEDIA:
@@ -33,7 +45,7 @@ def inventory(collection, external=()):
             except (OSError, ValueError):
                 continue
             if path.suffix.lower() in ('.img', '.ima'):
-                labels[key] = path.parent.name + ' ' + path.stem
+                labels[key] = ' '.join((label, path.parent.name, path.stem))
     for path in external:
         try:
             if path.is_relative_to(root):
@@ -61,9 +73,9 @@ class CollectionBrowser:
 
         def worker():
             try:
-                results.put((token, done, work(), False))
+                results.put((token, done, work()))
             except Exception as error:
-                results.put((token, failed or self.error, error, True))
+                results.put((token, failed or self.error, error))
 
         threading.Thread(target=worker, daemon=True).start()
         return True
@@ -71,7 +83,7 @@ class CollectionBrowser:
     def drain_background(self):
         while True:
             try:
-                token, callback, result, _ = self.results.get_nowait()
+                token, callback, result = self.results.get_nowait()
             except queue.Empty:
                 break
             self.jobs.discard(token)

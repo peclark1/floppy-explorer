@@ -2,8 +2,9 @@
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 import os
-import re
 from uuid import UUID
+
+from platform_support import validate_windows_paths
 
 
 SCHEMA = 1
@@ -19,14 +20,8 @@ def relative_name(name):
     """Canonical POSIX spelling, portable across SMB clients."""
     if not isinstance(name, str) or not name or name.startswith('/'):
         raise ValueError('Expected a collection-relative path')
-    parts = name.split('/')
-    for part in parts:
-        if (part in ('', '.', '..') or part.rstrip(' .') != part
-                or re.search(r'[\\:*?"<>|\x00-\x1f]', part)
-                or re.fullmatch(r'CON|PRN|AUX|NUL|(?:COM|LPT)[1-9¹²³]',
-                                part.split('.')[0], flags=re.I)):
-            raise ValueError('Unsafe collection-relative path: ' + name)
-    return PurePosixPath(*parts).as_posix()
+    validate_windows_paths([name])
+    return PurePosixPath(name).as_posix()
 
 
 def lexical_absolute(path):

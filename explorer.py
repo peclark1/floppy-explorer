@@ -329,6 +329,9 @@ class App(CollectionBrowser):
             self.health.set_image(self.current)
 
     def reveal_match(self, match, preview=False):
+        if not match.image.is_relative_to(self.root) and match.image not in self.external:
+            self.error('This result belongs to a different collection. Search the current collection again.')
+            return
         self.external.append(match.image)
         self.pending_reveal = match
         self.pending_reveal_preview = preview

@@ -119,6 +119,8 @@ def legacy_preview(collection, current, state, aliases=()):
             try:
                 name = paths.map(source)
                 if field == 'catalog_documents':
+                    if not value:
+                        continue
                     mapped = []
                     for reference in value:
                         try:
