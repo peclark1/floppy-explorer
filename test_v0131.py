@@ -306,3 +306,90 @@ class BootLibraryTests(unittest.TestCase):
             self.assertFalse(discovered)
             self.assertTrue(any('link.img' in notice for notice in skipped))
 
+    def _capture_fixture(self, root):
+        import json
+        folder = root / 'IBM' / 'ASSEMBLER'
+        folder.mkdir(parents=True)
+        for ext in ('img', 'imd', 'scp'):
+            (folder / ('ASSEMBLER-read1.' + ext)).write_bytes(('original ' + ext).encode())
+        (folder / 'ASSEMBLER-read2.scp').write_bytes(b'original retry')
+        (folder / 'capture-read1.log').write_text('Original capture command')
+        (folder / 'archive.json').write_text(json.dumps({
+            'label': 'Assembler', 'source': 'ASSEMBLER-read1.scp',
+            'source_scp': '/home/peclark/floppy-archives/IBM/ASSEMBLER/ASSEMBLER-read1.scp',
+            'details': {'image': 'ASSEMBLER-read1.img'}}))
+        (folder / 'SHA256SUMS').write_text(''.join(
+            f'{image_digest(path)}  {path.name}\n' for path in sorted(folder.iterdir())))
+        return folder
+
+    def test_rename_entire_capture_and_staging(self):
+        import json
+        from group_ui import rename_capture
+        from groups import new_group
+        from catalog import verify
+        shared = self._capture_fixture(self.collection.media_root)
+        staging = Path(self.directory) / 'staging'
+        staged = self._capture_fixture(staging)
+        old = 'IBM/ASSEMBLER/ASSEMBLER-read1.img'
+        new = 'IBM/Microsoft-MASM/Microsoft-MASM-read1.img'
+        hashes = {p.name: image_digest(p) for p in shared.iterdir()
+                  if p.name not in ('archive.json', 'SHA256SUMS')}
+        group = new_group('Tools', [old])
+        entry = new_boot_disk('Archive image', 'archive', old)
+
+        def metadata(data):
+            enable_library(data)
+            data['images'][old] = {'notes': 'Preserve notes', 'favorite': True}
+            data['groups'][group['id']] = group
+            data['boot_disks'][entry['id']] = entry
+
+        self.store.commit(0, metadata)
+        result, paths = rename_capture(self.collection, self.store, old,
+                                       'Microsoft-MASM', 1, staging_root=staging)
+        self.assertEqual(result.detail, '')
+        self.assertEqual(paths[old], new)
+        self.assertFalse(shared.exists())
+        self.assertFalse(staged.exists())
+        for root in (self.collection.media_root, staging):
+            renamed = root / 'IBM' / 'Microsoft-MASM'
+            for filename, digest in hashes.items():
+                self.assertEqual(image_digest(renamed / filename.replace('ASSEMBLER', 'Microsoft-MASM')), digest)
+            manifest = json.loads((renamed / 'archive.json').read_text())
+            self.assertEqual(manifest['label'], 'Microsoft-MASM')
+            self.assertEqual(manifest['source'], 'Microsoft-MASM-read1.scp')
+            self.assertTrue(manifest['source_scp'].endswith('/Microsoft-MASM/Microsoft-MASM-read1.scp'))
+            self.assertEqual(manifest['rename_history'][0]['previous_label'], 'Assembler')
+            self.assertTrue(all(row[1] == 'MATCH' for row in verify(renamed)))
+        self.assertEqual(result.data['images'][new]['notes'], 'Preserve notes')
+        self.assertEqual(result.data['groups'][group['id']]['members'][0]['path'], new)
+        self.assertEqual(result.data['boot_disks'][entry['id']]['image']['path'], new)
+        self.assertEqual(self.store.open().data, result.data)
+
+    def test_capture_rename_blocks_collision_and_preserves_old_on_failure(self):
+        from group_ui import rename_capture
+        from unittest.mock import patch
+        folder = self._capture_fixture(self.collection.media_root)
+        old = 'IBM/ASSEMBLER/ASSEMBLER-read1.img'
+        collision = folder.with_name('Existing')
+        collision.mkdir()
+        with self.assertRaises(FileExistsError):
+            rename_capture(self.collection, self.store, old, 'Existing', 0)
+        with self.assertRaises(ValueError):
+            rename_capture(self.collection, self.store, old, '../escape', 0)
+        original = (folder / 'ASSEMBLER-read1.img').read_bytes()
+        with patch('catalog_store._publish', side_effect=OSError('publication interrupted')):
+            with self.assertRaisesRegex(ValueError, 'Original captures were retained'):
+                rename_capture(self.collection, self.store, old, 'Corrected', 0)
+        self.assertEqual((folder / 'ASSEMBLER-read1.img').read_bytes(), original)
+        self.assertEqual((folder.with_name('Corrected') / 'Corrected-read1.img').read_bytes(), original)
+
+    def test_capture_rename_refuses_bad_checksum(self):
+        from group_ui import rename_capture
+        folder = self._capture_fixture(self.collection.media_root)
+        image = folder / 'ASSEMBLER-read1.img'
+        image.write_bytes(b'changed after capture')
+        with self.assertRaisesRegex(ValueError, 'Existing checksum mismatch'):
+            rename_capture(self.collection, self.store, 'IBM/ASSEMBLER/ASSEMBLER-read1.img', 'New', 0)
+        self.assertEqual(image.read_bytes(), b'changed after capture')
+        self.assertEqual(self.store.open().data['revision'], 0)
+
