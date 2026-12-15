@@ -84,7 +84,8 @@ def collection_settings(app):
             index = picker.current()
             identity = str(uuid4()) if create or index < 0 else identities[index]
             label = name.get().strip() or root.name or str(root)
-            config = Collection(identity, label, root, catalog, mode.get())
+            config = Collection(identity, label, root, catalog, mode.get(),
+                                boot_directory=records.get(identity, {}).get('boot_directory'))
         except ValueError as error:
             detail.set(str(error))
             return
@@ -107,7 +108,8 @@ def collection_settings(app):
             else:
                 snapshot = store.open()
             return Collection(snapshot.data['collection_id'], label if name_value else snapshot.data['name'],
-                              root, catalog, config.mode)
+                              root, catalog, config.mode, boot_directory=records.get(
+                                  snapshot.data['collection_id'], {}).get('boot_directory'))
 
         def connected(collection):
             app.use_collection(collection)
