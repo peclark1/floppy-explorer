@@ -1,6 +1,9 @@
 """Group selection, browser context actions, and ordered membership editing."""
 from copy import deepcopy
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+import os
+import shutil
+from uuid import uuid4
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
@@ -191,6 +194,174 @@ def edit_group(app, parent=None, key=None, paths=(), focus_path=None):
     return win
 
 
+
+def rename_archive_image(collection, store, old, filename, revision):
+    """Rename one image, not its capture folder. Keep the source until publication."""
+    from catalog import HASH, MEDIA
+    from collections_model import relative_name
+    from boot_library import image_digest
+
+    source = collection.path(old)
+    if (not filename or filename != filename.strip() or '/' in filename or '\\' in filename
+            or any(ord(c) < 32 for c in filename)):
+        raise ValueError('Enter a filename only, without a directory or control characters.')
+    if Path(filename).suffix.lower() != source.suffix.lower() or source.suffix.lower() not in MEDIA:
+        raise ValueError('Keep the existing disk image extension.')
+    if filename.casefold() == source.name.casefold():
+        raise ValueError('Choose a different filename (case-only changes are not supported).')
+    new = relative_name(source.with_name(filename).relative_to(collection.media_root).as_posix())
+    target = collection.path(new)
+    created = False
+    digest = None
+    manifests = []
+
+    def edit(data):
+        if (new in data['images'] or any(m['path'] == new for g in data['groups'].values()
+                for m in g['members']) or any(e['image']['kind'] == 'archive' and
+                e['image']['path'] == new for e in data.get('boot_disks', {}).values())):
+            raise ValueError('The destination is already referenced by the catalog.')
+        data['images'][new] = data['images'].pop(old, {})
+        for group in data['groups'].values():
+            for member in group['members']:
+                if member['path'] == old:
+                    member['path'] = new
+        for record in data['images'].values():
+            if 'catalog_documents' in record:
+                record['catalog_documents'] = list(dict.fromkeys(
+                    new if p == old else p for p in record['catalog_documents']))
+        for entry in data.get('boot_disks', {}).values():
+            image = entry['image']
+            if image['kind'] == 'archive' and image['path'] == old:
+                image['path'] = new
+
+    def prepare(_directory):
+        nonlocal created, digest
+        if collection.path(old) != source or collection.path(new) != target or not source.is_file():
+            raise ValueError('The source image is unavailable.')
+        if any(p.name.casefold() == filename.casefold() for p in source.parent.iterdir()):
+            raise FileExistsError('A file or directory with that name already exists.')
+        # Rewrite only checksum filename references, not recorded capture labels or logs.
+        for parent in source.parents:
+            if not parent.is_relative_to(collection.media_root):
+                break
+            manifest = parent / 'SHA256SUMS'
+            if not manifest.exists() and not manifest.is_symlink():
+                continue
+            collection.identity(manifest)
+            if not manifest.is_file() or manifest.stat().st_size > 8_000_000:
+                raise ValueError('Unsafe or oversized checksum manifest: ' + str(manifest))
+            original = manifest.read_bytes()
+            lines = original.decode('utf-8-sig').splitlines(keepends=True)
+            old_ref = source.relative_to(parent).as_posix()
+            new_ref = target.relative_to(parent).as_posix()
+            changed = []
+            for line in lines:
+                body = line.rstrip('\r\n')
+                match = HASH.fullmatch(body)
+                if match and PurePosixPath(match[2]).as_posix() == old_ref:
+                    line = body[:66] + new_ref + line[len(body):]
+                changed.append(line)
+            rewritten = (b'\xef\xbb\xbf' if original.startswith(b'\xef\xbb\xbf') else b'') + ''.join(changed).encode('utf-8')
+            if rewritten != original:
+                manifests.append((manifest, original, rewritten))
+        digest = image_digest(source)
+        try:
+            # Exclusive creation prevents replacing an existing image even on SMB.
+            with target.open('xb') as output:
+                created = True
+                with source.open('rb') as stream:
+                    shutil.copyfileobj(stream, output)
+                output.flush()
+                os.fsync(output.fileno())
+            if image_digest(target) != digest or image_digest(source) != digest:
+                raise ValueError('Image changed or copy verification failed.')
+        except Exception:
+            if created:
+                target.unlink(missing_ok=True)
+                created = False
+            raise
+
+    def finish():
+        # Publication already succeeded. On any cleanup error retain both copies.
+        try:
+            if image_digest(source) != digest or image_digest(target) != digest:
+                raise ValueError('Image changed during rename.')
+            for manifest, original, rewritten in manifests:
+                if manifest.read_bytes() != original:
+                    raise ValueError('Checksum manifest changed during rename: ' + str(manifest))
+                temporary = manifest.with_name('.rename-' + uuid4().hex + '.tmp')
+                try:
+                    with temporary.open('xb') as output:
+                        output.write(rewritten)
+                        output.flush()
+                        os.fsync(output.fileno())
+                    shutil.copymode(manifest, temporary)
+                    os.replace(temporary, manifest)
+                finally:
+                    temporary.unlink(missing_ok=True)
+            source.unlink()
+        except (OSError, ValueError) as error:
+            return 'New filename is cataloged, but the old copy was retained or cleanup is incomplete: ' + str(error)
+        return ''
+
+    try:
+        return store.commit(revision, edit, prepare=prepare, finish=finish)
+    except (OSError, ValueError) as error:
+        if created:
+            raise ValueError(f'Rename interrupted; the original was retained. Inspect both {source} and {target} before retrying: {error}') from error
+        raise
+
+
+def rename_file_dialog(app, path):
+    if app.session:
+        app.error('Close the active emulator session before renaming a file.')
+        return
+    if reason := app.catalog_edit_error():
+        app.error(reason)
+        return
+    old = app.disk_key(path)
+    if old is None:
+        app.error('Select a disk within the collection.')
+        return
+    app.remember_note()
+    if (app.collection.id, path) in app.note_drafts:
+        app.error('Save the disk note before renaming the file.')
+        return
+    filename = simpledialog.askstring('Rename file', 'New filename (keep the extension):',
+                                    initialvalue=path.name, parent=app.win)
+    if filename is None or filename == path.name:
+        return
+    if not messagebox.askokcancel('Rename archive file',
+            f'Rename {path.name} to {filename}?\n\n'
+            'Only this image filename changes; its capture folder, original capture labels and other images stay unchanged.\n\n'
+            'Close other archive editors and pause capture/backup jobs. If this image was published from a staging directory, '
+            'correct the corresponding source filename and checksum references separately before the next backup, '
+            'or the old filename may reappear.', parent=app.win):
+        return
+    collection, store, revision = app.collection, app.store, app.catalog_data['revision']
+    outcome = []
+
+    def work():
+        snapshot = rename_archive_image(collection, store, old, filename, revision)
+        outcome.append(snapshot.detail)
+        return snapshot
+
+    def done():
+        target = path.with_name(filename)
+        for name in ('external_disk_profiles', 'emulator_associations', 'dosbox_startup'):
+            values = app.state.get(name, {})
+            if str(path) in values and str(target) not in values:
+                values[str(target)] = values.pop(str(path))
+        if 'recent' in app.state:
+            app.state['recent'] = list(dict.fromkeys(str(target) if p == str(path) else p
+                                                    for p in app.state['recent']))
+        app.refresh(prefer=target, done=app.save_state)
+        if outcome[0]:
+            messagebox.showwarning('Rename file', outcome[0], parent=app.win)
+
+    app.ordered_catalog_write(work, done)
+
+
 def browser_menu(app, event):
     mouse = getattr(event, 'num', None) == 3
     row = app.disks.identify_row(event.y) if mouse else app.disks.focus()
@@ -262,6 +433,8 @@ def browser_menu(app, event):
         app.tabs.select(1)
         app.notes.focus_set()
 
+    command('Rename file…', lambda: rename_file_dialog(app, app.root.joinpath(*paths[0].split('/'))),
+            len(paths) == 1, edit=True)
     command('Create group from selected disks…', lambda: edit_group(app, paths=paths), bool(paths), edit=True)
     command('Add to existing group…', lambda: choose_group(app, app.win, add), bool(paths and groups), edit=True)
     command('Remove from selected group', remove, bool(key in related), edit=True)
