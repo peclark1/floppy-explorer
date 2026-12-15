@@ -1,12 +1,14 @@
 """Boot library editing and startup selection."""
 from copy import deepcopy
+from dataclasses import replace
 from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from uuid import uuid4
 
 from boot_library import (BOOT_SCHEMA, FIELDS, FORMATS, MAX_IMAGE, STATUSES, enable_library,
-                          entry_path, image_digest, import_master, new_boot_disk, validate_library)
+                          entry_path, image_digest, import_master, new_boot_disk, validate_library,
+                          DIRECTORY_SCHEMA, discover_directory, enable_directory_library, preferred_boot_id)
 from box86 import DRIVES
 from dialog_layout import dialog_layout, show_modal
 from groups import natural_key
@@ -22,7 +24,7 @@ def library_picker(app, parent, emulator, saved=None):
             continue
         label = f'{entry["name"]} · {entry["status"]} ({key[:8]})'
         choices[label] = key
-    preferred = saved or app.state.get('default_boot_disks', {}).get(app.collection.id)
+    preferred = preferred_boot_id(entries, saved or app.state.get('default_boot_disks', {}).get(app.collection.id))
     value = tk.StringVar(parent, value=next((name for name, key in choices.items() if key == preferred), ''))
     field = ttk.Combobox(parent, textvariable=value, values=list(choices), width=42, state='readonly')
 
@@ -130,9 +132,21 @@ def boot_library_dialog(app):
     win.title('Boot Disk Library')
     win.transient(app.win)
     body, footer = dialog_layout(win)
-    tree = app.tree(body, ('os', 'status'), ('Operating system', 'Boot verification'), ('Boot disk',))
+    directory = tk.StringVar(win, value=str(app.collection.boot_directory or 'Not configured'))
+    scan_status = tk.StringVar(win, value='Directory images are referenced in place, not copied.')
+    settings = ttk.Frame(body)
+    settings.pack(fill='x', pady=(0, 5))
+    ttk.Label(settings, text='Boot disk directory').pack(anchor='w')
+    directory_row = ttk.Frame(settings)
+    directory_row.pack(fill='x')
+    ttk.Label(directory_row, textvariable=directory, wraplength=550).pack(side='left', fill='x', expand=True)
+    ttk.Button(directory_row, text='Choose directory…', command=lambda: choose_directory()).pack(side='right')
+    ttk.Button(directory_row, text='Refresh library', command=lambda: refresh_directory()).pack(side='right', padx=4)
+    ttk.Label(settings, textvariable=scan_status, wraplength=680).pack(anchor='w', pady=4)
+    tree = app.tree(body, ('os', 'geometry', 'status'), ('Operating system', 'Geometry', 'Boot verification'), ('Boot disk',))
     tree.configure(height=10)
-    tree.column('#0', width=300)
+    tree.column('#0', width=220)
+    tree.column('geometry', width=240)
     default = app.state.setdefault('default_boot_disks', {})
 
     def listing():
@@ -140,10 +154,90 @@ def boot_library_dialog(app):
         tree.delete(*tree.get_children())
         for key, entry in sorted(app.catalog_data.get('boot_disks', {}).items(),
                                  key=lambda item: natural_key(item[1]['name'])):
-            name = ('★ ' if key == default.get(app.collection.id) else '') + entry['name']
-            tree.insert('', 'end', iid=key, text=name, values=(entry.get('os', ''), entry['status']))
+            name = ('★ ' if key == preferred_boot_id(app.catalog_data.get('boot_disks', {}), default.get(app.collection.id)) else '') + entry['name']
+            os_version = ' '.join(filter(None, (entry.get('os'), entry.get('version'))))
+            tree.insert('', 'end', iid=key, text=name,
+                        values=(os_version, entry.get('drive_type') or entry.get('geometry', ''), entry['status']))
         if selection and tree.exists(selection[0]):
             tree.selection_set(selection[0])
+
+    def choose_directory():
+        path = filedialog.askdirectory(parent=win, title='Choose shared boot disk directory',
+                                       initialdir=app.collection.boot_directory or app.collection.catalog_location.parent,
+                                       mustexist=True)
+        if not path:
+            return
+        try:
+            collection = replace(app.collection, boot_directory=Path(path))
+            if collection.boot_directory.is_symlink() or not collection.boot_directory.is_dir():
+                raise ValueError('Choose an existing directory, not a symbolic link.')
+            if collection.boot_directory != app.collection.boot_directory and any(
+                    entry['image']['kind'] == 'directory' for entry in app.catalog_data.get('boot_disks', {}).values()):
+                if not messagebox.askyesno('Change boot disk directory',
+                        'Existing directory references will use the new location on this computer. '
+                        'Their recorded checksums must still match. Continue?', parent=win):
+                    return
+            app.collection = collection
+            app.state.setdefault('collections', {})[collection.id] = collection.config()
+            app.save_state()
+            directory.set(str(collection.boot_directory))
+            refresh_directory()
+        except (OSError, ValueError) as error:
+            app.error(error)
+
+    def refresh_directory():
+        collection = app.collection
+        if collection.boot_directory is None:
+            scan_status.set('Choose the directory containing your boot images.')
+            return
+        scan_status.set('Scanning boot disk directory…')
+        entries = deepcopy(app.catalog_data.get('boot_disks', {}))
+
+        def failed(error):
+            if win.winfo_exists():
+                scan_status.set('Directory scan failed: ' + str(error))
+
+        def scanned(result):
+            if not win.winfo_exists() or collection != app.collection:
+                return
+            additions, skipped = result
+            listing()
+            current = app.catalog_data.get('boot_disks', {})
+            existing = {entry['image']['path'].casefold() for entry in current.values()
+                        if entry['image']['kind'] == 'directory'}
+            additions = {key: entry for key, entry in additions.items()
+                         if key not in current and entry['image']['path'].casefold() not in existing}
+            summary = f'{len(additions)} new boot disk(s)' + (f'; {len(skipped)} skipped' if skipped else '')
+            if not additions:
+                scan_status.set('Library up to date. ' + summary + ('. ' + '; '.join(skipped[:3]) if skipped else ''))
+                return
+            if reason := app.catalog_edit_error():
+                scan_status.set(summary + '. ' + reason + ' Use Refresh library to retry.')
+                return
+            if app.catalog_data['schema'] < DIRECTORY_SCHEMA and not messagebox.askyesno(
+                    'Upgrade catalog for directory boot disks',
+                    f'Add {len(additions)} directory image(s) by reference and upgrade the catalog to schema 3? '
+                    'The previous revision is retained. Update Explorer on all computers before using this catalog.',
+                    parent=win):
+                scan_status.set('Directory discovery deferred. Refresh library to retry.')
+                return
+
+            def edit(data):
+                enable_directory_library(data)
+                for key, entry in additions.items():
+                    data['boot_disks'].setdefault(key, entry)
+
+            def saved():
+                if win.winfo_exists():
+                    listing()
+                    scan_status.set(summary + ' added by reference; no image files copied.' +
+                                    (' ' + '; '.join(skipped[:3]) if skipped else ''))
+
+            if not app.apply_catalog(edit, done=saved):
+                scan_status.set('Catalog busy. Use Refresh library to retry.')
+
+        if not app.background('boot-directory', lambda: discover_directory(collection, entries), scanned, failed):
+            scan_status.set('A directory scan is already running. Refresh again when it completes.')
 
     def chosen():
         selected = tree.selection()
@@ -184,8 +278,10 @@ def boot_library_dialog(app):
 
     def remove(key, entry):
         base = app.catalog_data['revision']
+        notice = (' The directory image will be rediscovered on the next refresh.'
+                  if entry['image']['kind'] == 'directory' else '')
         if messagebox.askyesno('Remove boot disk', f'Remove {entry["name"]} from the library? '
-                               'The master image will be kept.', parent=win):
+                               'The master image will be kept.' + notice, parent=win):
             app.apply_catalog(lambda data: data['boot_disks'].pop(key), base=base, done=listing)
 
     def contents(key, entry):
@@ -205,5 +301,17 @@ def boot_library_dialog(app):
         ttk.Button(footer, text=label, command=action).grid(row=index // 4, column=index % 4, sticky='ew', padx=2, pady=2)
     ttk.Button(footer, text='Close', command=win.destroy).grid(row=1, column=3, padx=2, pady=2)
     tree.bind('<Double-1>', lambda _: with_entry(contents))
+    def close():
+        app.win.unbind('<<CatalogChanged>>', binding)
+        win.destroy()
+
+    binding = app.win.bind('<<CatalogChanged>>', lambda _: listing() if win.winfo_exists() else None, add='+')
+    win.protocol('WM_DELETE_WINDOW', close)
+    # The Close button is created above; its command must also remove the binding.
+    for widget in footer.winfo_children():
+        if isinstance(widget, ttk.Button) and widget.cget('text') == 'Close':
+            widget.configure(command=close)
     listing()
+    if app.collection.boot_directory is not None:
+        win.after_idle(refresh_directory)
     return win
