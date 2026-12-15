@@ -15,12 +15,10 @@ emulator executables, ROMs, VM directories, writable disks and workspaces on the
 individual computers.
 
 1. Have the storage administrator provision the catalog directory and grant both
-   clients write access to it. The iMac's existing Hobby mount passed a writable-catalog
-   test. DiskArchiving's current mount uses `nobrl`, so Explorer opens shared catalogs
-   read-only there. Configure a server-locking SMB mount for DiskArchiving's catalog
-   directory during deployment. You may keep media on a separate read-only mount. The corresponding catalog mount must use normal
-   SMB byte-range locking and coherent caching, such as Linux `cache=strict`.
-   Update those mounts only as part of an approved deployment.
+   clients write access to it. The existing Hobby mounts passed two-way catalog
+   validation with SMB 3.1.1, `cache=strict`, `actimeo=1`, and server-side byte-range
+   locking enabled. The production catalog directory had yet to be provisioned
+   at validation time.
 2. With temporary media and a separate test catalog, have each computer make a change.
    Verify that the other sees it, that a stale editor reports a conflict, and that a
    client with its catalog mount unavailable displays the read-only stale state.
@@ -51,6 +49,21 @@ individual computers.
 6. Switch both hosts to the same catalog and test browsing, a metadata edit and a
    disposable emulator launch. A change to the media staging/publishing or TrueNAS/ZFS
    replication workflow is outside the Explorer deployment.
+
+## Cross-machine validation on December 15, 2026
+
+The iMac created a disposable catalog on the existing Hobby share and wrote a group
+with two synthetic disk records. DiskArchiving read that revision, changed the group
+name and a member role, and added a disk note. The iMac read all three changes.
+
+Each host held a write transaction while the other attempted to write and received
+a lock conflict. After lock release, both hosts rejected stale revisions. Two
+simultaneous edits to different disk records were preserved after the rejected
+writer refreshed and retried. Two simultaneous edits to the same disk note left the
+accepted value intact and the stale retry was rejected. Both hosts agreed on the
+complete final catalog and independently validated the six retained revisions (0–5).
+The disposable catalog was removed. All 80 regression tests passed, including the
+Tk tests under Xvfb.
 
 At development time the private read-only preview found six importable logical emulator
 associations on the iMac and three unresolved associations. DiskArchiving's three
