@@ -140,7 +140,7 @@ def advanced(app,index_path):
         else: images,root=snapshot[0]; status.set('Filtering cached index (no image reads)…')
         rebuild=force.get() if scan else False
         if scan: force.set(False)
-        worker[0]=threading.Thread(target=work,args=(images,dict(app.state.get('filesystem_profiles',{})),opts,root,scan,rebuild),daemon=True); worker[0].start(); w.after(30,drain)
+        worker[0]=threading.Thread(target=work,args=(images,app.filesystem_profiles(),opts,root,scan,rebuild),daemon=True); worker[0].start(); w.after(30,drain)
     def live():
         pending[0]=None
         if running[0]: changed[0]=True; return
@@ -157,13 +157,13 @@ def advanced(app,index_path):
         if sel and sel[0] in rows:
             image,path,size,*_=rows[sel[0]]
             if path:
-                if app.reveal_match(Match(Path(image),path,size)) and preview: app.preview()
+                app.reveal_match(Match(Path(image),path,size),preview)
             else: app.search.set(''); app.filter.set('All disks'); app.refresh(prefer=Path(image)); app.win.lift()
     def strings():
         try:
             sel=tree.selection()
             if len(sel)!=1 or not rows[sel[0]][1]: raise ValueError('Select one file row')
-            image,path,size,sha,_=rows[sel[0]]; reader=open_fs(image,app.state.get('filesystem_profiles',{}).get(image,'Auto')); entry=next(e for e in reader.walk() if e.path==path and not e.directory); data=reader.read(entry)
+            image,path,size,sha,_=rows[sel[0]]; reader=open_fs(image,app.disk_record(Path(image)).get('filesystem_profiles','Auto')); entry=next(e for e in reader.walk() if e.path==path and not e.directory); data=reader.read(entry)
             import hashlib
             if hashlib.sha256(data).hexdigest()!=sha: raise ValueError('File changed since scan')
             output=[]; total=0
@@ -179,7 +179,7 @@ def advanced(app,index_path):
             if len(sel)!=2 or not all(rows[i][1] for i in sel): raise ValueError('Select exactly two file rows (Ctrl-click)')
             data=[]
             for i in sel:
-                image,path,size,sha,_=rows[i]; reader=open_fs(image,app.state.get('filesystem_profiles',{}).get(image,'Auto')); entry=next(e for e in reader.walk() if e.path==path and not e.directory); b=reader.read(entry)
+                image,path,size,sha,_=rows[i]; reader=open_fs(image,app.disk_record(Path(image)).get('filesystem_profiles','Auto')); entry=next(e for e in reader.walk() if e.path==path and not e.directory); b=reader.read(entry)
                 import hashlib
                 if hashlib.sha256(b).hexdigest()!=sha: raise ValueError('File changed since scan')
                 data.append(b)

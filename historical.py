@@ -76,7 +76,10 @@ def configure_custom_cpm(items, apply=True):
         if not math.ceil(p.entries*32/p.block)<count<=65536 or p.block*slots<16384: raise FormatError('Invalid CP/M allocation layout: '+name)
         new[key]=p
     if apply:
-        CPM_PROFILES.clear(); CPM_PROFILES.update(BUILTIN_CPM_PROFILES); CPM_PROFILES.update(new)
+        # Keep imported references usable. Build the replacement before updating.
+        CPM_PROFILES.update({**BUILTIN_CPM_PROFILES, **new})
+        for obsolete in tuple(CPM_PROFILES.keys() - BUILTIN_CPM_PROFILES.keys() - new.keys()):
+            CPM_PROFILES.pop(obsolete, None)
     return tuple(BUILTIN_CPM_PROFILES)+tuple(new)
 
 def profile_signature(profile):
@@ -91,8 +94,8 @@ def skew_order(n,step):
     return result
 
 class CPM(Reader):
-    def __init__(self,path,profile):
-        self.format_name=profile; p=CPM_PROFILES[profile]; raw=image_bytes(path)
+    def __init__(self,path,profile,definition=None):
+        self.format_name=profile; p=definition or CPM_PROFILES[profile]; raw=image_bytes(path)
         if len(raw)!=p.size: raise FormatError(f'Profile expects {p.size:,} bytes, got {len(raw):,}')
         order=skew_order(p.sectors,p.skew); track=p.sectors*p.sector_size
         if p.skew!=1:
@@ -318,7 +321,8 @@ class TarDisk(Reader):
 PROFILES=('Auto','FAT12','UCSD Pascal','XENIX 1K','Early XENIX 512','Traditional TAR',*CPM_PROFILES)
 
 def open_fs(path,profile='Auto'):
-    if profile in CPM_PROFILES: return CPM(path,profile)
+    cpm_profile = CPM_PROFILES.get(profile)
+    if cpm_profile is not None: return CPM(path,profile,cpm_profile)
     if profile=='UCSD Pascal': return Pascal(path)
     if profile=='XENIX 1K': return Xenix(path)
     if profile=='Early XENIX 512': return Xenix512(path)
@@ -335,5 +339,5 @@ def open_fs(path,profile='Auto'):
             if profile=='FAT12': raise
     if len(candidates)==1: return candidates[0]
     if len(candidates)>1: raise FormatError('Multiple plausible filesystems; select a profile explicitly')
-    size=Path(path).stat().st_size; hints=[k for k,p in CPM_PROFILES.items() if p.size==size]
+    size=Path(path).stat().st_size; hints=[k for k,p in CPM_PROFILES.copy().items() if p.size==size]
     raise FormatError('Unsupported or damaged filesystem. Select a known CP/M profile if appropriate'+ ('; size matches '+', '.join(hints) if hints else ''))

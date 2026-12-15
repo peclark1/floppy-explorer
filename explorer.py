@@ -2,6 +2,7 @@
 """Floppy Archive Explorer: a separate, preservation-first desktop utility."""
 import argparse, hashlib, json, os, shutil, subprocess, tempfile, tkinter as tk
 import queue, threading, sqlite3
+from uuid import uuid4
 from tkinter import ttk, filedialog, messagebox
 from pathlib import Path
 from historical import open_fs, PROFILES, configure_custom_cpm
@@ -12,45 +13,80 @@ from emulator_ui import external_dialog, box86_dialog
 from advanced_ui import advanced, recovery_dialog, backup_dialog
 from catalog_ui import catalog_dialog
 from machine_ui import machine_dialog
+from collection_browser import CollectionBrowser, inventory
+from collections_model import Collection, lexical_absolute
 
 from platform_support import locations, open_host_path
 HOME=Path.home()
 DEFAULT,STATE,INDEX,WORK=locations()
 
-def load_state():
-    try: return json.loads(STATE.read_text())
-    except (OSError,ValueError): return {}
+def load_state(path=STATE):
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
 
 def digest(p):
     with p.open('rb') as f: return hashlib.file_digest(f,'sha256').hexdigest()
 
 def discover(root):
-    return sorted((p for p in root.rglob('*') if p.is_file() and p.suffix.lower() in ('.img','.ima')),key=lambda p:str(p).casefold()) if root.is_dir() else []
+    return sorted((Path(folder) / name for folder, _, files in os.walk(root, followlinks=False)
+                   for name in files if Path(name).suffix.lower() in ('.img', '.ima')
+                   and not (Path(folder) / name).is_symlink()
+                   and (Path(folder) / name).resolve().is_relative_to(root.resolve())),
+                  key=lambda path: str(path).casefold())
 
 def configure_treeview_rows(win, style):
-    """Size all Treeview rows using the active theme's actual font metrics."""
-    tree_font = style.lookup('Treeview', 'font') or 'TkDefaultFont'
-    linespace = int(win.tk.call('font', 'metrics', tree_font, '-linespace'))
+    font = style.lookup('Treeview', 'font') or 'TkDefaultFont'
+    linespace = int(win.tk.call('font', 'metrics', font, '-linespace'))
     style.configure('Treeview', rowheight=max(26, linespace + 6))
 
 
-class App:
+class App(CollectionBrowser):
     def __init__(self, win, root=None, initial=None):
-        self.win=win; self.state=load_state(); self.root=Path(root or self.state.get('root',DEFAULT)).expanduser().resolve(); self.external=[]; self.images=[]; self.current=None; self.fs=None; self.entries=[]; self.session=None; self.note_id=None; self.note_dirty=False; self.archive_ids={}; self.file_ids={}
-        self.profile_names=PROFILES
-        try:
-            names=configure_custom_cpm(self.state.get('custom_cpm_profiles',{})); self.profile_names=tuple(dict.fromkeys(PROFILES+names))
-        except ValueError as exc: messagebox.showwarning('Custom CP/M profiles',str(exc),parent=win)
+        self.win = win
+        self.preference_file = STATE.with_name('preferences-v013.json')
+        self.legacy_state = load_state(STATE)
+        self.state = load_state(self.preference_file) if self.preference_file.exists() else {
+            key: value for key, value in self.legacy_state.items() if key not in
+            {'notes', 'favorites', 'filesystem_profiles', 'checksums', 'hashes',
+             'catalog_packages', 'catalog_documents', 'custom_cpm_profiles'}
+        }
+        self.root = lexical_absolute(root or self.state.get('root', DEFAULT))
+        self.external = []
+        self.images = []
+        self.current = self.fs = self.session = self.note_id = None
+        self.entries = []
+        self.archive_ids, self.file_ids, self.browser_nodes, self.row_groups = {}, {}, {}, {}
+        self.catalog_cache = {}
+        self.note_drafts = {}
+        self.pending_reveal = None
+        self.note_dirty = False
+        self.note_base = ''
+        self.profile_names = PROFILES
+        self.begin_background()
+        self.connection = tk.StringVar()
+        self.active_disk = tk.StringVar()
+        self.view = tk.StringVar(value=self.state.get('browser_view', 'Folders'))
         self.search=tk.StringVar(); self.filter=tk.StringVar(value='All disks'); self.status=tk.StringVar(value='Ready'); self.path_text=tk.StringVar(value=str(self.root)); self.details=tk.StringVar(); self.fav_text=tk.StringVar(value='☆ Favorite'); self.save_changes=tk.BooleanVar(value=False)
-        win.title('Floppy Archive Explorer 0.12'); win.geometry(self.state.get('geometry','1180x760')); win.minsize(850,560); win.protocol('WM_DELETE_WINDOW',self.close)
+        win.title('Floppy Archive Explorer 0.13'); win.geometry(self.state.get('geometry','1180x760')); win.minsize(850,560); win.protocol('WM_DELETE_WINDOW',self.close)
         style=ttk.Style(win); style.configure('Title.TLabel',font=('TkDefaultFont',17,'bold')); style.configure('Sub.TLabel',font=('TkDefaultFont',11,'bold')); configure_treeview_rows(win, style)
         top=ttk.Frame(win,padding=(14,10)); top.pack(fill='x'); ttk.Label(top,text='Floppy Archive Explorer',style='Title.TLabel').pack(side='left'); ttk.Button(top,text='Emulator settings…',command=self.emulator_settings).pack(side='right',padx=(10,0)); ttk.Label(top,text='Read-only archive browsing • disposable emulator images').pack(side='right')
-        bar=ttk.Frame(win,padding=(14,0,14,10)); bar.pack(fill='x'); ttk.Label(bar,text='Archive:').pack(side='left'); ttk.Entry(bar,textvariable=self.path_text,state='readonly').pack(side='left',fill='x',expand=True,padx=6); self.btn(bar,'Change root',self.choose_root); self.btn(bar,'Open IMG…',self.open_image); self.btn(bar,'Refresh',self.refresh); self.btn(bar,'Find files…',self.find_files); self.btn(bar,'Archive management…',lambda:catalog_dialog(self))
+        bar=ttk.Frame(win,padding=(14,0,14,10)); bar.pack(fill='x'); ttk.Label(bar,text='Archive:').pack(side='left'); ttk.Entry(bar,textvariable=self.path_text,state='readonly').pack(side='left',fill='x',expand=True,padx=6); self.btn(bar,'Collections…',self.choose_root); self.btn(bar,'Open IMG…',self.open_image); self.btn(bar,'Refresh',self.refresh_all); self.btn(bar,'Find files…',self.find_files); self.btn(bar,'Archive management…',lambda:catalog_dialog(self))
         panes=ttk.Panedwindow(win,orient='horizontal'); panes.pack(fill='both',expand=True,padx=14)
         left=ttk.Frame(panes,padding=(0,0,8,0)); right=ttk.Frame(panes,padding=(8,0,0,0)); panes.add(left,weight=1); panes.add(right,weight=2)
-        ttk.Label(left,text='Archived disk images',style='Sub.TLabel').pack(anchor='w'); q=ttk.Frame(left); q.pack(fill='x',pady=6); ttk.Entry(q,textvariable=self.search).pack(side='left',fill='x',expand=True); combo=ttk.Combobox(q,textvariable=self.filter,values=('All disks','Favorites','Recent'),state='readonly',width=11); combo.pack(side='left',padx=(5,0)); combo.bind('<<ComboboxSelected>>',lambda e:self.populate()); self.search.trace_add('write',lambda *_:self.populate())
-        self.disks=self.tree(left,('size',),('Size',),('Disk / image',)); self.disks.column('#0',width=280); self.disks.column('size',width=80,anchor='e'); self.disks.bind('<<TreeviewSelect>>',self.select_disk); self.disks.bind('<Double-1>',lambda e:self.launch_dialog() if self.disks.identify_row(e.y) else None)
-        a=ttk.Frame(left); a.pack(fill='x',pady=6); ttk.Button(a,textvariable=self.fav_text,command=self.favorite).pack(side='left'); self.btn(a,'Open folder',self.open_folder); self.btn(a,'Collection stats…',lambda:collection(self))
+        viewbar=ttk.Frame(left); viewbar.pack(fill='x')
+        ttk.Label(viewbar,text='Disk browser',style='Sub.TLabel').pack(side='left')
+        view_selector=ttk.Combobox(viewbar,textvariable=self.view,values=('Folders','Groups','All disks'),state='readonly',width=11)
+        view_selector.pack(side='right'); view_selector.bind('<<ComboboxSelected>>',lambda _:self.change_view())
+        q=ttk.Frame(left); q.pack(fill='x',pady=6); ttk.Entry(q,textvariable=self.search).pack(side='left',fill='x',expand=True); combo=ttk.Combobox(q,textvariable=self.filter,values=('All disks','Favorites','Recent'),state='readonly',width=11); combo.pack(side='left',padx=(5,0)); combo.bind('<<ComboboxSelected>>',lambda e:self.populate()); self.search.trace_add('write',lambda *_:self.populate())
+        self.disks=self.tree(left,('size',),('Size',),('Disk / image',)); self.disks.column('#0',width=280); self.disks.column('size',width=80,anchor='e'); self.disks.configure(selectmode='extended')
+        self.disks.bind('<<TreeviewSelect>>',self.select_disk)
+        self.disks.bind('<Double-1>',lambda e:self.launch_dialog() if self.disks.identify_row(e.y) in self.archive_ids and len(self.selected_disks()) == 1 else None)
+        self.disks.bind('<Button-3>',self.browser_menu); self.disks.bind('<Shift-F10>',self.browser_menu)
+        ttk.Label(left,textvariable=self.active_disk,wraplength=350).pack(anchor='w')
+        a=ttk.Frame(left); a.pack(fill='x',pady=6); self.favorite_button=ttk.Button(a,textvariable=self.fav_text,command=self.favorite); self.favorite_button.pack(side='left'); self.btn(a,'Open folder',self.open_folder); self.btn(a,'Collection stats…',lambda:collection(self))
         extras=ttk.Frame(left); extras.pack(fill='x',pady=(0,6)); self.btn(extras,'Content search…',lambda:advanced(self,INDEX.with_name('content-index-v1.sqlite3'))); self.btn(extras,'IMD recovery…',lambda:recovery_dialog(self)); self.btn(extras,'DOS BACKUP…',lambda:backup_dialog(self))
         ttk.Label(right,textvariable=self.details,wraplength=650,justify='left').pack(anchor='w',fill='x',pady=(0,8))
         actions=ttk.Frame(right); actions.pack(fill='x',pady=(0,7)); self.btn(actions,'Launch DOSBox…',self.launch_dialog); self.btn(actions,'Quick launch',self.quick); self.btn(actions,'SHA-256',self.checksum); self.btn(actions,'C: workspace',lambda:self.open_path(WORK,create=True))
@@ -58,11 +94,50 @@ class App:
         tabs=ttk.Notebook(right); self.tabs=tabs; tabs.pack(fill='both',expand=True); contents=ttk.Frame(tabs,padding=8); notes=ttk.Frame(tabs,padding=8); tabs.add(contents,text='Disk contents'); self.contents_tab=contents; tabs.add(notes,text='Archive notes'); health=ttk.Frame(tabs,padding=8); tabs.add(health,text='Capture health'); self.health_tab=health; self.health=HealthPanel(self,health); self.health_dirty=True; tabs.bind('<<NotebookTabChanged>>',self.health_selected)
         profilebar=ttk.Frame(contents); profilebar.pack(fill='x',pady=(0,6)); ttk.Label(profilebar,text='Filesystem profile:').pack(side='left'); self.profile=tk.StringVar(value='Auto'); self.profile_combo=ttk.Combobox(profilebar,textvariable=self.profile,values=self.profile_names,state='readonly',width=39); self.profile_combo.pack(side='left',fill='x',expand=True,padx=5); self.profile_combo.bind('<<ComboboxSelected>>',self.change_profile); self.btn(profilebar,'Custom…',self.custom_profiles); self.preview_status=tk.StringVar(value='Select a disk to browse'); ttk.Label(contents,textvariable=self.preview_status,wraplength=640).pack(anchor='w',pady=(0,6)); self.files=self.tree(contents,('size','type'),('Bytes','Type'),('Filename',)); self.files.column('#0',width=290); self.files.column('size',width=100,anchor='e'); self.files.column('type',width=80); self.files.bind('<Double-1>',lambda e:self.preview())
         f=ttk.Frame(contents); f.pack(fill='x',pady=(6,0)); self.btn(f,'View text',lambda:self.preview('text')); self.btn(f,'View hex',lambda:self.preview('hex')); self.btn(f,'Extract selected',lambda:self.extract(False)); self.btn(f,'Extract all',lambda:self.extract(True))
-        ttk.Label(notes,text='Notes are stored separately from the archive.').pack(anchor='w'); self.notes=tk.Text(notes,wrap='word',undo=True,height=10); self.notes.pack(fill='both',expand=True,pady=6); self.notes.bind('<<Modified>>',self.note_changed); ttk.Button(notes,text='Save notes',command=self.save_note).pack(anchor='e')
-        foot=ttk.Frame(win,padding=(14,8)); foot.pack(fill='x'); ttk.Label(foot,textvariable=self.status).pack(side='left'); ttk.Label(foot,text='Launcher passes only working disk copies').pack(side='right')
-        if initial: self.external.append(Path(initial).expanduser().resolve())
-        self.refresh(prefer=Path(initial).expanduser().resolve() if initial else Path(self.state['last_image']) if self.state.get('last_image') else None)
-        win.bind('<Control-Shift-B>',lambda e:box86_dialog(self,quick=True)); win.bind('<Control-Shift-F>',lambda e:self.find_files()); win.bind('<F5>',lambda e:self.refresh()); win.bind('<Control-f>',lambda e:q.winfo_children()[0].focus_set())
+        ttk.Label(notes,text='Notes are stored separately from the archive.').pack(anchor='w'); self.notes=tk.Text(notes,wrap='word',undo=True,height=10); self.notes.pack(fill='both',expand=True,pady=6); self.notes.bind('<<Modified>>',self.note_changed); self.note_button=ttk.Button(notes,text='Save notes',command=self.save_note); self.note_button.pack(anchor='e')
+        foot=ttk.Frame(win,padding=(14,8)); foot.pack(fill='x')
+        connection_line=ttk.Frame(foot); connection_line.pack(fill='x')
+        ttk.Label(connection_line,textvariable=self.connection).pack(side='left')
+        ttk.Button(connection_line,text='Connection details…',command=self.connection_details).pack(side='right')
+        ttk.Label(foot,textvariable=self.status).pack(anchor='w')
+        selected = self.state.get('collections', {}).get(self.state.get('active_collection'))
+        if selected and root is None:
+            collection, create = Collection(**selected), False
+        else:
+            collection, create = self.default_collection(self.root)
+        last = self.state.get('last_image')
+        prefer = lexical_absolute(initial) if initial else lexical_absolute(last) if last else None
+        if not initial and prefer and not prefer.is_relative_to(collection.media_root):
+            prefer = None
+        self.use_collection(collection, create, prefer)
+        win.after(3000,self.poll_collection)
+        win.bind('<Control-Shift-B>',lambda e:box86_dialog(self,quick=True))
+        win.bind('<Control-Shift-F>',lambda e:self.find_files())
+        win.bind('<F5>',lambda e:self.refresh_all())
+        win.bind('<Control-f>',lambda e:q.winfo_children()[0].focus_set())
+
+    def connection_details(self):
+        messagebox.showinfo('Collection connection', self.connection.get(), parent=self.win,
+                            detail=str(self.collection.catalog_location) +
+                            ('\n\n' + self.catalog_detail if self.catalog_detail else ''))
+
+    def remember_emulator(self, path, kind):
+        if self.disk_key(path) and self.metadata_writable() and self.disk_record(path).get('emulator') != kind:
+            self.set_disk_metadata(path, 'emulator', kind)
+
+    def refresh_all(self):
+        self.read_catalog()
+        self.refresh()
+
+    def change_view(self):
+        self.state['browser_view'] = self.view.get()
+        self.save_state()
+        self.populate()
+
+    def browser_menu(self, event):
+        from group_ui import browser_menu
+        return browser_menu(self, event)
+
     @staticmethod
     def digest_file(p): return digest(p)
     def btn(self,parent,text,cmd):
@@ -72,89 +147,210 @@ class App:
         for c,h in zip(columns,headers): tree.heading(c,text=h)
         scroll=ttk.Scrollbar(frame,orient='vertical',command=tree.yview); tree.configure(yscrollcommand=scroll.set); scroll.pack(side='right',fill='y'); tree.pack(side='left',fill='both',expand=True); return tree
     def save_state(self):
-        self.state['root']=str(self.root)
-        self.state['geometry']=self.win.geometry()
-        if self.current: self.state['last_image']=str(self.current)
+        self.state['root'] = str(self.root)
+        self.state['geometry'] = self.win.geometry()
+        if self.current:
+            self.state['last_image'] = str(self.current)
+        temp = self.preference_file.with_name('.preferences-' + uuid4().hex + '.tmp')
         try:
-            STATE.parent.mkdir(parents=True,exist_ok=True); tmp=STATE.with_suffix('.tmp'); tmp.write_text(json.dumps(self.state,indent=2)); tmp.replace(STATE)
-        except OSError as e: self.status.set('Could not save preferences: '+str(e))
-    def note_changed(self,event=None):
-        if self.notes.edit_modified(): self.note_dirty=True; self.notes.edit_modified(False)
+            self.preference_file.parent.mkdir(parents=True, exist_ok=True)
+            with temp.open('x', encoding='utf-8') as output:
+                json.dump(self.state, output, indent=2)
+            temp.replace(self.preference_file)
+        except OSError as error:
+            self.status.set('Could not save preferences: ' + str(error))
+        finally:
+            temp.unlink(missing_ok=True)
+
+    def note_changed(self, event=None):
+        if self.notes.edit_modified():
+            self.note_dirty = True
+            self.notes.edit_modified(False)
+
+    def remember_note(self):
+        if self.note_id and self.note_dirty:
+            self.note_drafts[self.note_id] = (self.notes.get('1.0', 'end-1c'), self.note_base)
+
     def save_note(self):
-        if self.note_id:
-            value=self.notes.get('1.0','end-1c'); notes=self.state.setdefault('notes',{})
-            if value!=notes.get(self.note_id,''):
-                notes[self.note_id]=value; self.save_state()
-            self.note_dirty=False
+        self.remember_note()
+        draft = self.note_drafts.get(self.note_id)
+        if draft is None:
+            return
+        path, note_id = self.current, self.note_id
+        value, original = draft
+        current = self.disk_record(path).get('notes', '')
+        if current != original and current != value:
+            if not messagebox.askyesno('Conflicting disk note',
+                    'The saved note changed in another Explorer. Replace it with your draft?',
+                    detail='Saved note:\n' + current, parent=self.win):
+                return
+
+        def saved():
+            if self.note_drafts.get(note_id) == draft:
+                self.note_drafts.pop(note_id, None)
+            if self.note_id == note_id and self.notes.get('1.0', 'end-1c') == value:
+                self.note_dirty = False
+                self.note_base = value
+                self.update_disk_metadata()
+
+        self.set_disk_metadata(path, 'notes', value, done=saved)
+
     def choose_root(self):
-        p=filedialog.askdirectory(initialdir=self.root if self.root.exists() else HOME,parent=self.win)
-        if p: self.root=Path(p).resolve(); self.path_text.set(str(self.root)); self.save_state(); self.refresh()
+        from collection_ui import collection_settings
+        collection_settings(self)
+
     def open_image(self):
-        p=self.pick();
-        if p: self.external.append(p); self.search.set(''); self.filter.set('All disks'); self.refresh(prefer=p)
+        path = self.pick()
+        if path:
+            self.external.append(path)
+            self.search.set('')
+            self.filter.set('All disks')
+            if self.view.get() == 'Groups':
+                self.view.set('All disks')
+            self.refresh(prefer=path)
+
     def pick(self):
-        p=filedialog.askopenfilename(parent=self.win,initialdir=self.current.parent if self.current else (self.root if self.root.exists() else HOME),filetypes=[('Floppy images','*.img *.ima *.IMG *.IMA'),('All files','*')]); return Path(p).resolve() if p else None
-    def refresh(self,prefer=None):
-        try:
-            self.images=list(dict.fromkeys(discover(self.root)+[p for p in self.external if p.is_file()])); self.populate(prefer)
-            selected=self.disks.selection()
-            if selected: self.show_disk(self.archive_ids[selected[0]])
-        except OSError as e: self.error(e)
-    def populate(self,prefer=None):
-        if not hasattr(self,'disks'): return
-        prefer=prefer or self.current; self.disks.delete(*self.disks.get_children()); self.archive_ids={}; fav=self.state.get('favorites',[]); recent=self.state.get('recent',[]); query=self.search.get().casefold(); mode=self.filter.get(); images=self.images
-        if mode=='Recent': images=sorted((p for p in images if str(p) in recent),key=lambda p:recent.index(str(p)))
-        for p in images:
-            name=str(p.relative_to(self.root)) if p.is_relative_to(self.root) else str(p)
-            if query not in name.casefold() or (mode=='Favorites' and str(p) not in fav): continue
-            try: size=p.stat().st_size
-            except OSError: continue
-            item=self.disks.insert('','end',text=('★ ' if str(p) in fav else '')+name,values=(f'{size/1024:g} KiB',)); self.archive_ids[item]=p
-            if p==prefer: self.disks.selection_set(item); self.disks.see(item)
-        if not self.disks.selection() and self.disks.get_children(): self.disks.selection_set(self.disks.get_children()[0])
-        if not self.disks.selection(): self.show_disk(None)
-        self.status.set(f'{len(self.archive_ids)} shown / {len(self.images)} images discovered')
-    def select_disk(self,event=None):
-        sel=self.disks.selection(); p=self.archive_ids.get(sel[0]) if sel else None
-        if p!=self.current: self.show_disk(p)
-    def change_profile(self,event=None):
-        if not self.current: return
-        profiles=self.state.setdefault('filesystem_profiles',{})
-        if self.profile.get()=='Auto': profiles.pop(str(self.current),None)
-        else: profiles[str(self.current)]=self.profile.get()
-        self.save_state(); self.show_disk(self.current)
-    def show_disk(self,p):
-        self.save_note(); self.current=p; self.fs=None; self.entries=[]; self.file_ids={}; self.files.delete(*self.files.get_children()); self.note_id=str(p) if p else None; self.notes.delete('1.0','end'); self.notes.insert('1.0',self.state.get('notes',{}).get(self.note_id,'')); self.notes.edit_modified(False); self.note_dirty=False
-        self.fav_text.set('★ Favorite' if str(p) in self.state.get('favorites',[]) else '☆ Favorite')
-        self.profile.set(self.state.get('filesystem_profiles',{}).get(str(p),'Auto')); self.profile_combo.configure(state='readonly' if p else 'disabled')
-        if not p: self.details.set('No disk selected'); self.preview_status.set('Select a disk image'); self.health_dirty=True; self.health_selected(); return
-        try:
-            siblings=list(p.parent.iterdir()); formats='  '.join(f'{ext.upper()}: {sum(x.is_file() and x.suffix.lower()=="."+ext for x in siblings)}' for ext in ('scp','imd','img','ima')); info=f'{p.name}  •  {p.stat().st_size:,} bytes\nFiles in archive folder: {formats}'
-            self.fs=open_fs(p,self.profile.get()); self.entries=list(self.fs.walk()); parents={'':''}
-            for e in self.entries:
-                parent=e.path.rpartition('/')[0]; item=self.files.insert(parents[parent],'end',text=e.name,values=('' if e.directory else f'{e.size:,}','Folder' if e.directory else 'File')); self.file_ids[item]=e
-                if e.directory: parents[e.path]=item
-            self.details.set(info+'\n'+self.fs.format_name+(f' • Volume: {self.fs.label}' if self.fs.label else ''))
-            self.preview_status.set(f'{sum(not e.directory for e in self.entries)} files'+(' • '+self.fs.warning if self.fs.warning else ''))
-        except (OSError,ValueError) as e:
-            self.fs=None; self.entries=[]; self.files.delete(*self.files.get_children()); self.file_ids={}; self.details.set(locals().get('info',str(p))); self.preview_status.set('Preview unavailable: '+str(e)+'. Choose a known profile if applicable; non-DOS disks may need a different emulator.')
-        self.health_dirty=True; self.health_selected()
+        path = filedialog.askopenfilename(parent=self.win,
+            initialdir=self.current.parent if self.current else self.root if self.media_available else HOME,
+            filetypes=[('Floppy images','*.img *.ima *.IMG *.IMA'),('All files','*')])
+        return lexical_absolute(path) if path else None
+
+    def change_profile(self, event=None):
+        if self.current:
+            path = self.current
+            self.set_disk_metadata(path, 'filesystem_profiles', self.profile.get(),
+                                   done=lambda: self.load_disk(path) if path == self.current else None)
+
+    def update_disk_metadata(self):
+        record = self.disk_record(self.current)
+        if not self.note_dirty and self.note_id not in self.note_drafts:
+            self.note_base = record.get('notes', '')
+            self.notes.configure(state='normal')
+            self.notes.delete('1.0','end')
+            self.notes.insert('1.0', self.note_base)
+            self.notes.edit_modified(False)
+        self.fav_text.set('★ Favorite' if record.get('favorite') else '☆ Favorite')
+        profile = record.get('filesystem_profiles', 'Auto')
+        if profile != self.profile.get() and self.current:
+            self.profile.set(profile)
+            self.load_disk(self.current)
+        self.update_metadata_controls()
+
+    def show_disk(self, path):
+        self.remember_note()
+        self.current = path
+        self.note_id = (self.collection.id, path) if path else None
+        self.note_dirty = False
+        self.profile.set(self.disk_record(path).get('filesystem_profiles', 'Auto'))
+        self.update_disk_metadata()
+        if self.note_id in self.note_drafts:
+            value, self.note_base = self.note_drafts[self.note_id]
+            self.notes.configure(state='normal')
+            self.notes.delete('1.0', 'end')
+            self.notes.insert('1.0', value)
+            self.notes.edit_modified(False)
+            self.note_dirty = True
+            self.update_metadata_controls()
+        self.load_disk(path)
+
+    def load_disk(self, path):
+        token = uuid4()
+        self.preview_token = token
+        self.fs = None
+        self.entries = []
+        self.file_ids = {}
+        self.files.delete(*self.files.get_children())
+        self.health_dirty = True
+        if path is None:
+            self.details.set('No disk selected')
+            self.preview_status.set('Select a disk image')
+            self.health_selected()
+            return
+        profile = self.profile.get()
+        self.details.set(f'{path.name}  •  {self.inventory_sizes.get(path, 0):,} bytes')
+        self.preview_status.set('Reading filesystem…')
+        collection = self.collection
+
+        def read():
+            if path.is_relative_to(collection.media_root):
+                collection.identity(path)
+            reader = open_fs(path, profile)
+            return reader, list(reader.walk())
+
+        def failed(error):
+            if self.preview_token == token:
+                self.preview_status.set('Preview unavailable: ' + str(error))
+                self.health_selected()
+                if self.pending_reveal and self.pending_reveal.image == path:
+                    self.pending_reveal = None
+                    self.status.set('Search result could not be opened: ' + str(error))
+
+        def loaded(result):
+            if self.preview_token != token:
+                return
+            self.fs, self.entries = result
+            parents = {'': ''}
+            for entry in self.entries:
+                parent = entry.path.rpartition('/')[0]
+                item = self.files.insert(parents[parent], 'end', text=entry.name,
+                    values=('' if entry.directory else f'{entry.size:,}', 'Folder' if entry.directory else 'File'))
+                self.file_ids[item] = entry
+                if entry.directory:
+                    parents[entry.path] = item
+            label = f' • Volume: {self.fs.label}' if self.fs.label else ''
+            self.details.set(self.details.get() + '\n' + self.fs.format_name + label)
+            self.preview_status.set(f'{sum(not entry.directory for entry in self.entries)} files' +
+                                    (' • ' + self.fs.warning if self.fs.warning else ''))
+            self.health_selected()
+            if self.pending_reveal and self.pending_reveal.image == path:
+                self.reveal_entry(self.pending_reveal)
+
+        generation = self.generation
+
+        def submit():
+            if self.preview_token == token and generation == self.generation:
+                if not self.background('disk', read, loaded, failed):
+                    self.win.after(75, submit)
+        submit()
+
     def health_selected(self,event=None):
         if self.health_dirty and self.tabs.select()==str(self.health_tab):
-            self.health_dirty=False; self.health.set_image(self.current)
-    def reveal_match(self, match):
-        if not match.image.is_file(): self.error('Image no longer exists; run search again.'); return False
-        if match.image not in self.images: self.external.append(match.image)
-        self.search.set(''); self.filter.set('All disks'); self.refresh(prefer=match.image)
-        if self.current != match.image: return False
+            self.health_dirty=False
+            self.health.set_image(self.current)
+
+    def reveal_match(self, match, preview=False):
+        self.external.append(match.image)
+        self.pending_reveal = match
+        self.pending_reveal_preview = preview
+        self.search.set('')
+        self.filter.set('All disks')
+        if self.view.get() == 'Groups':
+            self.view.set('All disks')
+        self.refresh(prefer=match.image, done=lambda: self.reveal_entry(match)
+                     if self.current == match.image and self.fs else None)
+
+    def reveal_entry(self, match):
+        if self.pending_reveal is not match:
+            return
+        self.pending_reveal = None
         for item, entry in self.file_ids.items():
             if entry.path == match.path:
                 self.tabs.select(self.contents_tab)
-                parent=self.files.parent(item)
-                while parent:
-                    self.files.item(parent,open=True); parent=self.files.parent(parent)
-                self.files.selection_set(item); self.files.focus(item); self.files.see(item); self.win.lift(); return True
-        self.error('File no longer exists in this image or preview is unavailable. Search again.'); return False
+                self.files.selection_set(item)
+                self.files.focus(item)
+                self.files.see(item)
+                self.win.lift()
+                if self.pending_reveal_preview:
+                    self.preview()
+                return
+        self.error('File no longer exists in this image. Run search again.')
+
+    def filesystem_profiles(self):
+        return {str(self.root.joinpath(*key.split('/'))): record['filesystem_profiles']
+                for key, record in self.catalog_data['images'].items()
+                if 'filesystem_profiles' in record} | {
+                    str(path): self.disk_record(path).get('filesystem_profiles', 'Auto')
+                    for path in self.external if not path.is_relative_to(self.root)}
     def find_files(self):
         if getattr(self,'search_window',None) and self.search_window.winfo_exists(): self.search_window.lift(); return
         win=tk.Toplevel(self.win); self.search_window=win; win.title('Find files across archive'); win.geometry('930x560'); win.minsize(650,400)
@@ -212,11 +408,11 @@ class App:
             if running[0] or not query: return
             result.delete(*result.get_children()); records.clear(); errors.clear(); summary[:]=[0,0,0,0,0]; cancel.clear(); running[0]=True
             self.state['last_file_search']=query; self.save_state(); start_btn.configure(state='disabled'); stop_btn.configure(state='normal'); field.configure(state='disabled'); warning_btn.configure(state='disabled'); progress.set('Discovering disk images…')
-            threading.Thread(target=worker,args=(query,rebuild.get(),dict(self.state.get('filesystem_profiles',{}))),daemon=True).start(); win.after(60,drain)
+            threading.Thread(target=worker,args=(query,rebuild.get(),self.filesystem_profiles()),daemon=True).start(); win.after(60,drain)
         def reveal(preview=False):
             sel=result.selection()
-            if sel and self.reveal_match(records[sel[0]]):
-                if preview: self.preview()
+            if sel:
+                self.reveal_match(records[sel[0]], preview)
         def report():
             w=tk.Toplevel(win); w.title('Search scan report'); w.geometry('800x420'); t=tk.Text(w,wrap='word'); t.pack(fill='both',expand=True); t.insert('1.0','\n'.join(errors)); t.configure(state='disabled')
         def close():
@@ -238,36 +434,51 @@ class App:
         if not parent: return
         dest=None
         try:
+            if Path(parent).resolve().is_relative_to(self.root.resolve()):
+                raise ValueError('Choose a destination outside the archive root')
             dest=Path(tempfile.mkdtemp(prefix=self.current.stem+'-extracted-',dir=parent)); self.fs.extract(entries,dest); self.status.set('Extracted to '+str(dest)); self.open_path(dest)
         except (OSError,ValueError) as exc: self.error(str(exc)+(f'\nPartial extraction retained at {dest}' if dest else ''))
     def favorite(self):
-        if not self.current: return
-        fav=self.state.setdefault('favorites',[]); key=str(self.current); fav.remove(key) if key in fav else fav.append(key); self.save_state(); self.fav_text.set('★ Favorite' if key in fav else '☆ Favorite'); self.populate()
+        if self.current:
+            self.set_disk_metadata(self.current, 'favorite', not self.disk_record(self.current).get('favorite'))
     def open_path(self,p,create=False):
         try:
-            if create: p.mkdir(parents=True,exist_ok=True)
+            if create:
+                if p.resolve().is_relative_to(self.root.resolve()) or self.root.resolve().is_relative_to(p.resolve()):
+                    raise ValueError('Workspace overlaps the archive root')
+                p.mkdir(parents=True,exist_ok=True)
             open_host_path(p)
-        except OSError as e: self.error(e)
+        except (OSError, ValueError) as e: self.error(e)
     def open_folder(self):
         if self.current: self.open_path(self.current.parent)
     def checksum(self):
-        if not self.current: return
-        try:
-            result=digest(self.current); key=str(self.current); old=self.state.setdefault('checksums',{}).get(key); msg='First local baseline saved' if not old else ('Matches saved baseline' if result==old else 'WARNING: differs from saved baseline');
-            if not old: self.state['checksums'][key]=result; self.save_state()
-            messagebox.showinfo('SHA-256',msg+'\n\n'+result,parent=self.win)
-        except OSError as e: self.error(e)
+        if not self.current:
+            return
+        path = self.current
+        def checked(result):
+            old = self.disk_record(path).get('checksums')
+            if old:
+                msg = 'Matches saved baseline' if result == old else 'WARNING: differs from saved baseline'
+            elif self.set_disk_metadata(path, 'checksums', result):
+                msg = 'Saving first baseline'
+            else:
+                msg = 'SHA-256 calculated. Catalog baseline unavailable.'
+            messagebox.showinfo('SHA-256', msg + '\n\n' + result, parent=self.win)
+        self.background('checksum', lambda: digest(path), checked)
+
     def custom_profiles(self):
         dlg=tk.Toplevel(self.win); dlg.title('Custom CP/M filesystem profiles'); dlg.transient(self.win); dlg.grab_set(); dlg.geometry('720x440'); frame=ttk.Frame(dlg,padding=14); frame.pack(fill='both',expand=True)
-        ttk.Label(frame,text='JSON object of named CP/M profiles. Tracks are flattened surface tracks; boot is reserved tracks; skew is sector interleave. Only use documented geometry. Restart to apply changes safely.',wraplength=680).pack(anchor='w')
-        editor=tk.Text(frame,height=12); editor.pack(fill='both',expand=True,pady=8); editor.insert('1.0',json.dumps(self.state.get('custom_cpm_profiles',{}),indent=2))
+        ttk.Label(frame,text='JSON object of named CP/M profiles. Tracks are flattened surface tracks; boot is reserved tracks; skew is sector interleave. Only use documented geometry.',wraplength=680).pack(anchor='w')
+        editor=tk.Text(frame,height=12); editor.pack(fill='both',expand=True,pady=8); editor.insert('1.0',json.dumps(self.catalog_data['custom_cpm_profiles'],indent=2))
         ttk.Label(frame,text='Example values: {"tracks": 77, "sectors": 26, "sector_size": 128, "boot": 2, "block": 1024, "entries": 64, "skew": 1}',wraplength=680).pack(anchor='w')
+        revision = self.catalog_data['revision']
         def save():
             try:
                 values=json.loads(editor.get('1.0','end-1c'))
                 # Validate without changing the active profile dictionary during search.
                 configure_custom_cpm(values,apply=False)
-                self.state['custom_cpm_profiles']=values; self.save_state(); dlg.destroy(); messagebox.showinfo('Saved','Restart the explorer to load custom profiles.',parent=self.win)
+                self.apply_catalog(lambda data:data.update(custom_cpm_profiles=values),
+                                   base=revision, done=lambda: dlg.destroy() if dlg.winfo_exists() else None)
             except ValueError as e: messagebox.showerror('Invalid profile',str(e),parent=dlg)
         ttk.Button(frame,text='Save',command=save).pack(side='right'); ttk.Button(frame,text='Cancel',command=dlg.destroy).pack(side='right',padx=6)
     def emulator_settings(self):
@@ -360,7 +571,15 @@ class App:
     def error(self,e): messagebox.showerror('Floppy Archive Explorer',str(e),parent=self.win)
     def close(self):
         if self.session: messagebox.showinfo('Emulator running','Exit the emulator first so its temporary copies can be cleaned up.',parent=self.win); return
-        self.save_note(); self.save_state(); self.win.destroy()
+        self.remember_note()
+        if any((self.generation, lane) in self.jobs for lane in ('catalog-write', 'catalog-pending')):
+            self.status.set('Wait for the catalog write to finish')
+            return
+        if self.note_drafts and not messagebox.askyesno('Unsaved notes',
+                'Discard unsaved note drafts and close?', parent=self.win):
+            return
+        self.save_state()
+        self.win.destroy()
 
 def main():
     p=argparse.ArgumentParser(description=__doc__); p.add_argument('image',nargs='?'); p.add_argument('--root'); a=p.parse_args(); win=tk.Tk(); App(win,a.root,a.image); win.mainloop()

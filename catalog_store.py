@@ -23,7 +23,6 @@ IMAGE_FIELDS = {'notes', 'favorite', 'filesystem_profiles', 'checksums', 'hashes
 SECTIONS = ('images', 'groups', 'custom_cpm_profiles')
 MAX_BYTES = 64 * 1024 * 1024
 _PROCESS_LOCK = threading.Lock()
-_ABSENT = object()
 
 
 class CatalogConflict(ValueError):
@@ -98,7 +97,7 @@ def _check_linux_mount(path, shared):
                 mounts.append((len(mount.parts), mount, fields, after.split()))
     if not mounts:
         raise CatalogUnavailable('Cannot verify the catalog mount')
-    depth, mount, fields, filesystem = max(reversed(mounts), key=lambda entry: entry[0])
+    _, _, fields, filesystem = max(reversed(mounts), key=lambda entry: entry[0])
     if filesystem[0] == 'autofs':
         raise CatalogUnavailable('Catalog automount is unavailable')
     smb = filesystem[0] in ('cifs', 'smb3')
@@ -109,6 +108,14 @@ def _check_linux_mount(path, shared):
     if shared and {'nobrl', 'cache=loose'} & set(filesystem[2].split(',')):
         raise CatalogUnavailable('SMB must support server byte locks and coherent caching')
     return fields[2]
+
+
+def check_implicit_local_media(path):
+    resolved = path.resolve()
+    if sys.platform.startswith('linux'):
+        _check_linux_mount(resolved, False)
+    elif os.name == 'nt':
+        _check_windows_mount(resolved, False)
 
 
 def _check_windows_mount(path, shared):
@@ -144,6 +151,15 @@ def _directory(path, shared):
         yield resolved
 
 
+def unique_fields(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError('Duplicate JSON field: ' + key)
+        result[key] = value
+    return result
+
+
 def _read(directory, name, identity):
     path = directory / name
     if path.is_symlink() or not path.is_file():
@@ -154,7 +170,7 @@ def _read(directory, name, identity):
         payload = stream.read(MAX_BYTES + 1)
     if len(payload) > MAX_BYTES:
         raise ValueError('Catalog exceeds the size limit')
-    return validate(json.loads(payload), identity)
+    return validate(json.loads(payload, object_pairs_hook=unique_fields), identity)
 
 
 def _revision_name(revision):

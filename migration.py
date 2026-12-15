@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from pathlib import PurePosixPath, PureWindowsPath
 from uuid import UUID, uuid5
 
-from catalog_store import MAX_BYTES, validate
+from catalog_store import MAX_BYTES, unique_fields, validate
 from collections_model import relative_name
 from groups import new_group
 
@@ -65,7 +65,7 @@ class Preview:
         elif destination[key] == value:
             self.duplicates.append(label)
         else:
-            self.conflicts.append(label)
+            self.conflicts.append(f'{label}\n  Catalog: {destination[key]!r}\n  Incoming: {value!r}')
 
     def image(self, name, key, value):
         self.put(self.data['images'].setdefault(name, {}), key, value, f'{name} — {key}', key)
@@ -90,7 +90,7 @@ def _relative_source(root, value):
     return str(_absolute(root).joinpath(*relative_name(value).split('/')))
 
 
-def _legacy_group(name, package, preview, paths, map_volume):
+def _legacy_group(name, package, preview, map_volume):
     key = str(uuid5(UUID(preview.data['collection_id']), 'v1 package:' + name))
     group = new_group(name, group_id=key)
     group['type'] = 'Software package'
@@ -137,7 +137,7 @@ def legacy_preview(collection, current, state, aliases=()):
         except (ValueError, OSError) as error:
             preview.unresolved.append(f'{source} — favorite: {error}')
     for name, package in state.get('catalog_packages', {}).items():
-        _legacy_group(name, package, preview, paths,
+        _legacy_group(name, package, preview,
                       lambda source: paths.map(_relative_source(package['root'], source)))
     for name, profile in state.get('custom_cpm_profiles', {}).items():
         preview.put(preview.data['custom_cpm_profiles'], name, profile,
@@ -190,7 +190,7 @@ def portable_preview(collection, current, document):
                         'CP/M definition — ' + name, 'custom_cpm_profiles')
     else:
         for name, package in document['packages'].items():
-            _legacy_group(name, package, preview, paths, paths.existing)
+            _legacy_group(name, package, preview, paths.existing)
     validate(preview.data, collection.id)
     return preview
 
@@ -201,4 +201,4 @@ def read_document(path):
         content = stream.read(MAX_BYTES + 1)
     if len(content) > MAX_BYTES:
         raise ValueError('Metadata file exceeds the size limit')
-    return json.loads(content.decode('utf-8-sig'))
+    return json.loads(content.decode('utf-8-sig'), object_pairs_hook=unique_fields)
