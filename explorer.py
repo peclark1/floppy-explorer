@@ -609,11 +609,12 @@ class App(CollectionBrowser):
     def quick(self):
         if not self.current:
             return
-        from boot_library import entry_path
+        from boot_library import entry_path, preferred_boot_id
         method = self.state.get('dosbox_quick_method', 'Mount without booting')
         if method == 'Boot from library':
-            key = self.state.get('default_boot_disks', {}).get(self.collection.id)
-            entry = self.catalog_data.get('boot_disks', {}).get(key)
+            entries = self.catalog_data.get('boot_disks', {})
+            key = preferred_boot_id(entries, self.state.get('default_boot_disks', {}).get(self.collection.id))
+            entry = entries.get(key)
             if not entry:
                 self.launch_dialog()
                 return
