@@ -205,3 +205,104 @@ class BootLibraryTests(unittest.TestCase):
         self.assertEqual(self.boot.read_bytes(), original)
         self.assertEqual(self.boot.with_name('new.img').read_bytes(), original)
 
+    def test_directory_discovery_geometry_and_preferred_disk(self):
+        from dataclasses import replace
+        from boot_library import discover_directory, enable_directory_library, preferred_boot_id
+        root = Path(self.directory) / 'shared boot disks'
+        root.mkdir()
+        a, b = root / 'Dos6.22.img', root / 'Dos6.22-5.25.img'
+        a.write_bytes(b'A' * (1440 * 1024))
+        b.write_bytes(b'B' * (1200 * 1024))
+        (root / 'notes.txt').write_text('not a disk')
+        (root / 'Empty.img').touch()
+        collection = replace(self.collection, boot_directory=root)
+        self.assertEqual(Collection(**collection.config()), collection)
+        entries, skipped = discover_directory(collection, {})
+        self.assertEqual(len(entries), 2)
+        self.assertEqual(len(skipped), 1)
+        preferred = preferred_boot_id(entries)
+        self.assertEqual(entries[preferred]['name'], 'DOS 6.22')
+        self.assertEqual(entries[preferred]['drive_type'], '3.5" 1.44 MB')
+        self.assertEqual(entries[preferred]['status'], 'Unverified')
+        other = next(key for key in entries if key != preferred)
+        self.assertEqual(entries[other]['drive_type'], '5.25" 1.2 MB')
+        self.assertEqual(preferred_boot_id(entries, other), other)
+        before = {path: image_digest(path) for path in (a, b)}
+
+        def add(data):
+            enable_directory_library(data)
+            data['boot_disks'].update(entries)
+
+        result = self.store.commit(0, add).data
+        self.assertEqual(result['schema'], 3)
+        self.assertEqual(self.store.open().data, result)
+        self.assertEqual(entry_path(collection, entries[preferred]), a)
+        self.assertFalse((collection.catalog_location / 'Boot Disks').exists())
+        self.assertEqual({path: image_digest(path) for path in (a, b)}, before)
+        self.assertEqual(discover_directory(collection, entries)[0], {})
+        self.assertEqual(discover_directory(collection, {})[0], entries)
+        entries[preferred]['name'] = 'My edited boot disk'
+        self.assertEqual(discover_directory(collection, entries)[0], {})
+        self.assertEqual(entries[preferred]['name'], 'My edited boot disk')
+
+    def test_directory_library_preserves_schema_two_entries_and_exports(self):
+        from dataclasses import replace
+        from boot_library import discover_directory, enable_directory_library
+        root = Path(self.directory) / 'masters'
+        root.mkdir()
+        source = root / 'Dos5.0.img'
+        fixture(source)
+        collection = replace(self.collection, boot_directory=root)
+        archive = new_boot_disk('Original', 'archive', 'boot.img')
+        def add_old(data):
+            enable_library(data)
+            data['boot_disks'][archive['id']] = archive
+        self.store.commit(0, add_old)
+        new, _ = discover_directory(collection, {})
+        def add_new(data):
+            enable_directory_library(data)
+            data['boot_disks'].update(new)
+        data = self.store.commit(1, add_new).data
+        self.assertEqual(data['boot_disks'][archive['id']], archive)
+        document = portable_document(data)
+        self.assertEqual(document['schema'], 'floppy-explorer-catalog-v4')
+        self.assertEqual(portable_preview(collection, self.original, document).data['boot_disks'],
+                         data['boot_disks'])
+        missing = portable_preview(self.collection, self.original, document)
+        self.assertEqual(len(missing.unresolved), 1)
+        self.assertEqual(missing.data['boot_disks'], {archive['id']: archive})
+        entry = next(iter(new.values()))
+        with self.assertRaises(ValueError):
+            entry_path(self.collection, entry)
+        source.write_bytes(b'changed master')
+        with self.assertRaisesRegex(ValueError, 'checksum'):
+            entry_path(collection, entry)
+        self.assertEqual(discover_directory(collection, new)[0], {})
+        with self.assertRaises(ValueError):
+            validate(dict(data, schema=2))
+
+    def test_directory_references_cannot_escape_or_omit_checksum(self):
+        from dataclasses import replace
+        from boot_library import discover_directory, validate_library
+        root = Path(self.directory) / 'masters'
+        root.mkdir()
+        source = root / 'disk.img'
+        fixture(source)
+        collection = replace(self.collection, boot_directory=root)
+        entries, _ = discover_directory(collection, {})
+        entry = next(iter(entries.values()))
+        for name in ('../boot.img', 'nested/boot.img', '/boot.img'):
+            altered = dict(entry, image=dict(kind='directory', path=name))
+            with self.assertRaises(ValueError):
+                validate_library({'boot_disks': {entry['id']: altered}})
+        with self.assertRaises(ValueError):
+            validate_library({'boot_disks': {entry['id']: dict(entry, sha256='')}})
+        if hasattr(source, 'symlink_to'):
+            try:
+                (root / 'link.img').symlink_to(self.boot)
+            except OSError:
+                return  # Windows may require developer mode.
+            discovered, skipped = discover_directory(collection, entries)
+            self.assertFalse(discovered)
+            self.assertTrue(any('link.img' in notice for notice in skipped))
+
