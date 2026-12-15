@@ -15,6 +15,7 @@ from catalog_ui import catalog_dialog
 from machine_ui import machine_dialog
 from collection_browser import CollectionBrowser, inventory
 from collections_model import Collection, lexical_absolute
+from appearance import Appearance, MODES, configure_treeview_rows
 
 from platform_support import locations, open_host_path
 HOME=Path.home()
@@ -36,12 +37,6 @@ def discover(root):
                    and not (Path(folder) / name).is_symlink()
                    and (Path(folder) / name).resolve().is_relative_to(root.resolve())),
                   key=lambda path: str(path).casefold())
-
-def configure_treeview_rows(win, style):
-    font = style.lookup('Treeview', 'font') or 'TkDefaultFont'
-    linespace = int(win.tk.call('font', 'metrics', font, '-linespace'))
-    style.configure('Treeview', rowheight=max(26, linespace + 6))
-
 
 class App(CollectionBrowser):
     def __init__(self, win, root=None, initial=None):
@@ -71,8 +66,12 @@ class App(CollectionBrowser):
         self.view = tk.StringVar(value=self.state.get('browser_view', 'Folders'))
         self.search=tk.StringVar(); self.filter=tk.StringVar(value='All disks'); self.status=tk.StringVar(value='Ready'); self.path_text=tk.StringVar(value=str(self.root)); self.details=tk.StringVar(); self.fav_text=tk.StringVar(value='☆ Favorite'); self.save_changes=tk.BooleanVar(value=False)
         win.title('Floppy Archive Explorer 0.13'); win.geometry(self.state.get('geometry','1180x760')); win.minsize(850,560); win.protocol('WM_DELETE_WINDOW',self.close)
-        style=ttk.Style(win); style.configure('Title.TLabel',font=('TkDefaultFont',17,'bold')); style.configure('Sub.TLabel',font=('TkDefaultFont',11,'bold')); configure_treeview_rows(win, style)
-        top=ttk.Frame(win,padding=(14,10)); top.pack(fill='x'); ttk.Label(top,text='Floppy Archive Explorer',style='Title.TLabel').pack(side='left'); ttk.Button(top,text='Emulator settings…',command=self.emulator_settings).pack(side='right',padx=(10,0)); ttk.Label(top,text='Read-only archive browsing • disposable emulator images').pack(side='right')
+        self.appearance = Appearance(win, self.state.get('appearance', 'System'))
+        top=ttk.Frame(win,padding=(14,10)); top.pack(fill='x'); ttk.Label(top,text='Floppy Archive Explorer',style='Title.TLabel').pack(side='left'); ttk.Button(top,text='Emulator settings…',command=self.emulator_settings).pack(side='right',padx=(10,0)); self.theme_choice = tk.StringVar(win, value=self.appearance.mode)
+        theme=ttk.Combobox(top,textvariable=self.theme_choice,values=MODES,state='readonly',width=8)
+        theme.pack(side='right',padx=6)
+        ttk.Label(top,text='Appearance').pack(side='right')
+        theme.bind('<<ComboboxSelected>>',lambda _:self.change_appearance())
         bar=ttk.Frame(win,padding=(14,0,14,10)); bar.pack(fill='x'); ttk.Label(bar,text='Archive:').pack(side='left'); ttk.Entry(bar,textvariable=self.path_text,state='readonly').pack(side='left',fill='x',expand=True,padx=6); self.btn(bar,'Collections…',self.choose_root); self.btn(bar,'Open IMG…',self.open_image); self.btn(bar,'Refresh',self.refresh_all); self.btn(bar,'Find files…',self.find_files); self.btn(bar,'Archive management…',lambda:catalog_dialog(self))
         panes=ttk.Panedwindow(win,orient='horizontal'); panes.pack(fill='both',expand=True,padx=14)
         left=ttk.Frame(panes,padding=(0,0,8,0)); right=ttk.Frame(panes,padding=(8,0,0,0)); panes.add(left,weight=1); panes.add(right,weight=2)
@@ -115,6 +114,11 @@ class App(CollectionBrowser):
         win.bind('<Control-Shift-F>',lambda e:self.find_files())
         win.bind('<F5>',lambda e:self.refresh_all())
         win.bind('<Control-f>',lambda e:q.winfo_children()[0].focus_set())
+
+    def change_appearance(self):
+        self.appearance.set(self.theme_choice.get())
+        self.state['appearance'] = self.appearance.mode
+        self.save_state()
 
     def connection_details(self):
         messagebox.showinfo('Collection connection', self.connection.get(), parent=self.win,
@@ -237,7 +241,13 @@ class App(CollectionBrowser):
         self.update_metadata_controls()
 
     def show_disk(self, path):
+        previous = self.current
         self.remember_note()
+        if previous is not None and previous != path and self.note_id in self.note_drafts:
+            _, base = self.note_drafts[self.note_id]
+            editable = previous.is_relative_to(self.root) and self.metadata_writable()
+            if editable and self.disk_record(previous).get('notes', '') == base:
+                self.save_note()
         self.current = path
         self.note_id = (self.collection.id, path) if path else None
         self.note_dirty = False
@@ -579,6 +589,8 @@ class App(CollectionBrowser):
                 'Discard unsaved note drafts and close?', parent=self.win):
             return
         self.save_state()
+        for callback in self.win.tk.splitlist(self.win.tk.call('after', 'info')):
+            self.win.after_cancel(callback)
         self.win.destroy()
 
 def main():

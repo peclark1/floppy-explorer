@@ -49,9 +49,10 @@ def save_group(app, group, base, done=None):
 
 def delete_group(app, key, parent):
     name = app.catalog_data['groups'][key]['name']
+    base = app.catalog_data['revision']
     if messagebox.askyesno('Delete group', f'Delete the group “{name}”? Its disk images will be preserved.',
                           parent=parent):
-        app.apply_catalog(lambda data: data['groups'].pop(key))
+        app.apply_catalog(lambda data: data['groups'].pop(key), base=base)
 
 
 def edit_group(app, parent=None, key=None, paths=(), focus_path=None):
@@ -251,6 +252,7 @@ def browser_menu(app, event):
     command('Rename group…', rename, writable and key is not None)
     command('Delete group…', lambda: delete_group(app, key, app.win), writable and key is not None)
     command('Edit disk notes', edit_notes, bool(app.current) and str(app.notes['state']) == 'normal')
+    app.appearance.paint(menu)
     try:
         menu.tk_popup(event.x_root if mouse else app.disks.winfo_rootx()+20,
                       event.y_root if mouse else app.disks.winfo_rooty()+20)
