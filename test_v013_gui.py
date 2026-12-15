@@ -107,3 +107,119 @@ class BrowserGUITests(unittest.TestCase):
             self.assertEqual(str(app.notes['state']), 'disabled')
             self.assertFalse(external_directory.exists())
             self.assertTrue(app.media_available)
+
+    def test_single_disk_folder_multi_selection_and_expand_persistence(self):
+        import json
+        for folder, names in [('Disk 10', ['a.img']), ('Disk 2', ['a.img']), ('Disk 3', ['a.img','b.img'])]:
+            path = self.media / folder
+            path.mkdir()
+            for name in names:
+                fixture(path / name)
+        self.app.refresh()
+        self.wait_for(lambda: len(self.app.images) == 6)
+        tree = self.app.disks
+        rows = {tree.item(row, 'text'): row for row in tree.get_children()}
+        names = [tree.item(row, 'text') for row in tree.get_children() if row in self.app.browser_nodes]
+        self.assertEqual(names, ['Disk 2', 'Disk 3', 'Disk 10'])
+        one, two, multi = rows['Disk 2'], rows['Disk 10'], rows['Disk 3']
+        tree.focus(one)
+        tree.selection_set(one, two)
+        self.app.select_disk()
+        self.assertEqual(self.app.current, self.media / 'Disk 2/a.img')
+        self.assertEqual(set(self.app.selected_disks()), {self.media / 'Disk 2/a.img', self.media / 'Disk 10/a.img'})
+        tree.focus(multi)
+        tree.selection_set(multi)
+        self.app.select_disk()
+        self.assertIsNone(self.app.current)
+        self.app.expand_all(True)
+        self.app.disks.column('#0', width=570)
+        self.app.panes.sashpos(0, 490)
+        self.app.save_state()
+        stored = json.loads(self.app.preference_file.read_text())
+        self.assertIn('Disk 3', stored['expanded_browser'][self.app.collection.id]['Folders'])
+        self.assertEqual(stored['browser_dimensions']['name'], 570)
+        self.assertEqual(stored['browser_dimensions']['pane'], 490)
+        self.app.populate()
+        row = next(r for r in tree.get_children() if tree.item(r, 'text') == 'Disk 3')
+        self.assertTrue(tree.item(row, 'open'))
+        self.assertEqual(tree.selection(), (row,))
+
+    def test_group_context_menu_rename_heading_and_edit_member(self):
+        from types import SimpleNamespace
+        import tkinter as tk
+        from tkinter import ttk
+        from catalog_store import CatalogStore
+        app = self.app
+        group = new_group('Group 2', ['Disk A.img'])
+        key = group['id']
+        app.apply_catalog(lambda data: data['groups'].update({key: group}))
+        self.wait_for(lambda: key in app.catalog_data['groups'])
+        app.view.set('Groups')
+        app.search.set('Group 2')
+        app.change_view()
+        self.win.update()
+        tree = app.disks
+        heading = next(row for row in tree.get_children() if app.row_groups.get(row) == key)
+        tree.item(heading, open=True)
+        self.win.update()
+
+        def menu(row, label):
+            _, y, _, h = tree.bbox(row)
+            event = SimpleNamespace(num=3, y=y + h // 2, x_root=tree.winfo_rootx()+40,
+                                    y_root=tree.winfo_rooty()+y+h//2)
+            app.browser_menu(event)
+            menu = app._disk_menu
+            index = next(index for index in range(menu.index('end') + 1)
+                         if menu.type(index) == 'command' and menu.entrycget(index,'label') == label)
+            menu.invoke(index)
+            menu.unpost()
+
+        with patch('group_ui.simpledialog.askstring', return_value='Group 10'):
+            menu(heading, 'Rename group…')
+            self.wait_for(lambda: app.catalog_data['groups'][key]['name'] == 'Group 10')
+        app.search.set('Group 10')
+        heading = next(row for row in tree.get_children() if app.row_groups.get(row) == key)
+        self.win.update()
+        member = tree.get_children(heading)[0]
+        menu(member, 'Edit group properties…')
+        self.wait_for(lambda: any(isinstance(w,tk.Toplevel) and w.title() == 'Edit disk group'
+                                  for w in self.win.winfo_children()))
+        dialog = next(w for w in self.win.winfo_children() if isinstance(w,tk.Toplevel) and w.title() == 'Edit disk group')
+        def widgets(widget):
+            yield widget
+            for child in widget.winfo_children():
+                yield from widgets(child)
+        control = next(w for w in widgets(dialog) if isinstance(w,ttk.Button) and w['text']=='Number / role…')
+        with patch('group_ui.simpledialog.askstring', side_effect=['2','Installer']):
+            control.invoke()
+        button = next(w for w in widgets(dialog) if isinstance(w,ttk.Button) and w['text']=='Save group')
+        self.assertTrue(button.winfo_viewable())
+        button.invoke()
+        self.wait_for(lambda: app.catalog_data['revision'] == 3)
+        restarted = CatalogStore(app.collection.catalog_location, 'local', app.collection.id).open()
+        self.assertEqual(restarted.data['groups'][key]['members'][0],dict(path='Disk A.img',number=2,role='Installer'))
+
+    def test_launch_actions_visible_with_large_fonts(self):
+        from tkinter import ttk, font
+        from emulator_ui import box86_dialog
+        app = self.app
+        default = font.nametofont('TkDefaultFont', root=self.win)
+        default.configure(size=23)
+        for theme in ('Light', 'Dark', 'System'):
+            app.appearance.set(theme)
+            for dialog, caption in ((box86_dialog(app), 'Launch 86Box'), (app.launch_dialog(), 'Launch DOSBox')):
+                self.win.update()
+                pending = list(dialog.winfo_children())
+                while pending:
+                    child = pending.pop()
+                    if isinstance(child, ttk.Button) and child['text'] == caption:
+                        break
+                    pending.extend(child.winfo_children())
+                else:
+                    self.fail(caption + ' was not created')
+                self.assertTrue(child.winfo_viewable())
+                self.assertLessEqual(child.winfo_rooty()+child.winfo_height(),
+                                     dialog.winfo_rooty()+dialog.winfo_height())
+                self.assertLessEqual(child.winfo_rootx()+child.winfo_width(),
+                                     dialog.winfo_rootx()+dialog.winfo_width())
+                dialog.destroy()

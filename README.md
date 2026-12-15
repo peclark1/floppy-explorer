@@ -1,5 +1,15 @@
 # Floppy Archive Explorer — 0.12
 
+## v0.13.1 release notes
+
+- Single-image capture folders select their disk directly. Multi-image folders retain their children. The browser sorts numbers naturally and remembers expanded rows, pane widths and column widths. Use **Emulator settings** to hide extra child rows for single-image capture folders.
+- Group actions work from headings and member disks. When an edit cannot save, Explorer reports the catalog status. Launch and editing dialogs use visible action footers with scrollable forms.
+- **Boot disks** opens a collection library. Add an archive reference or copy a user-owned image, record its platform and emulator compatibility, and mark it known-good after testing. The preferred boot disk is a local setting. Emulators work on disposable copies of library masters and archived images.
+- DOSBox and DOSBox-X support booting a library disk in A: with an archive disk in B:. 86Box can use compatible configured floppy drives or boot from the VM’s installed hard disk according to its BIOS. MAME IBM PC profiles use the actual first and second floppy devices. SIMH requires the exact controller profile in the entry’s compatibility list. Live MAME and SIMH library boots remain unverified.
+- Explorer’s 86Box startup prompt is optional. The VM session lock remains active. The 86Box 6.0 quit checkbox changes an in-memory preference. To save the setting, use the emulator’s **Preferences → Emulator** and press **OK**, or use the supported per-profile quit option in Explorer’s Advanced settings. [86Box 6.0 preferences](https://86box.readthedocs.io/en/v6.0/usage/preferences.html)
+- Installing v0.13.1 keeps existing catalogs at schema 1. Enabling the library requires a separate upgrade confirmation. See [schema compatibility](docs/catalog-v013.md#boot-disk-library-in-schema-2) and [deployment](docs/deploy-v013.md#deploy-v0131).
+- [Browser in Light mode](docs/screenshots/v0131-browser-light.png) · [86Box in Light mode](docs/screenshots/v0131-86box-light.png) · [86Box in Dark mode](docs/screenshots/v0131-86box-dark.png) · [Boot Disk Library](docs/screenshots/v0131-boot-library.png)
+
 ## v0.13 release notes
 
 - Named collections keep disk identities relative to the archive root. Configure a
