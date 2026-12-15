@@ -3,7 +3,7 @@ import tkinter as tk
 from tkinter import ttk,filedialog,messagebox
 from pathlib import Path
 from machine_profiles import MACHINES,recommend,build_profile
-from catalog import inside,relative
+from groups import group_title
 from emulator_profiles import ExternalSession
 from emulator_ui import box86_dialog
 
@@ -37,18 +37,16 @@ def machine_dialog(app):
         s=listing.curselection()
         if s and s[0]>0: images.pop(s[0]); listing.delete(s[0])
     def add_package():
-        from tkinter import simpledialog
-        packages=app.state.get('catalog_packages',{})
-        available={k:v for k,v in packages.items() if v.get('root')==str(app.root)}
+        available=app.catalog_data['groups']
         if not available: return messagebox.showinfo('Packages','Create a software package in Archive management first.',parent=w)
-        names=list(sorted(available)); q=tk.Toplevel(w); q.title('Choose package'); q.transient(w); q.grab_set(); lst=tk.Listbox(q,width=55,height=9); lst.pack(fill='both',expand=True,padx=8,pady=8)
-        for n in names: lst.insert('end',n)
+        names=sorted(available,key=lambda key:available[key]['name'].casefold()); q=tk.Toplevel(w); q.title('Choose package'); q.transient(w); q.grab_set(); lst=tk.Listbox(q,width=55,height=9); lst.pack(fill='both',expand=True,padx=8,pady=8)
+        for n in names: lst.insert('end',group_title(available[n]))
         def select():
             sel=lst.curselection()
             if not sel: return
             pkg=available[names[sel[0]]]
             try:
-                candidates=[inside(app.root,p) for n,p in sorted(pkg['volumes'].items(),key=lambda x:int(x[0]))]
+                candidates=[app.collection.path(member['path']) for member in pkg['members'] if member['path']]
                 candidates=[p for p in candidates if p!=source and p not in images and p.is_file()]
                 limit=MACHINES[choice.get()][2]-len(images)
                 if limit<1: raise ValueError('No free drives for this machine profile')

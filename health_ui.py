@@ -17,24 +17,47 @@ class HealthPanel:
         self.tracks.bind('<Double-1>',lambda e:self.sector_detail()); row=ttk.Frame(frame); row.pack(fill='x',pady=5); app.btn(row,'Sector details…',self.sector_detail); app.btn(row,'IMD comment…',self.comment)
         ttk.Label(frame,text='Only sectors recorded in IMD are counted; absent IDs or tracks cannot be ruled out. Deleted-data marks alone are not errors.',wraplength=620).pack(anchor='w')
     def set_image(self,image):
-        self.image=image; self.paths=[]; self.choice.set(''); self.combo.configure(values=[]); self.clear();
-        if not image: self.summary.set('Select a disk image'); return
-        try:
-            exact,self.paths=matching_imds(image); self.combo.configure(values=[p.name for p in self.paths]);
-            if len(exact)==1: self.choice.set(exact[0].name); self.load_choice()
-            else: self.summary.set(self.hint()+'\n'+('Multiple or differently named IMD files: choose the intended capture explicitly.' if self.paths else 'No IMD in this folder; sector health is unknown.'))
-        except OSError as e: self.summary.set(str(e))
+        self.image=image; self.paths=[]; self.choice.set(''); self.combo.configure(values=[]); self.clear()
+        if not image:
+            self.summary.set('Select a disk image')
+            return
+        self.summary.set('Checking capture health…')
+
+        def ready(result):
+            if self.image != image:
+                return
+            exact,self.paths=result
+            self.combo.configure(values=[p.name for p in self.paths])
+            if len(exact)==1:
+                self.choice.set(exact[0].name)
+                self.load_choice()
+            else:
+                message=('Multiple or differently named IMD files: choose the intended capture explicitly.'
+                         if self.paths else 'No IMD in this folder; sector health is unknown.')
+                self.summary.set(self.hint()+'\n'+message)
+
+        def failed(error):
+            if self.image == image:
+                self.summary.set(str(error))
+
+        def submit():
+            if self.image == image and not self.app.background('health-images',lambda:matching_imds(image),ready,failed):
+                self.frame.after(75,submit)
+        submit()
+
     def hint(self):
         if not self.image: return ''
         try:
-            size=self.image.stat().st_size; hint=f'IMG: {size:,} bytes; {raw_hint(size)}'
+            size=self.app.inventory_sizes.get(self.image)
+            if size is None: return 'IMG unavailable'
+            hint=f'IMG: {size:,} bytes; {raw_hint(size)}'
             if self.app.fs and hasattr(self.app.fs,"spt"):
                 fs=self.app.fs; n=fs.spt*fs.heads
                 if n and fs.total%n==0: hint+=f'\nFAT12 reported/derived layout: {fs.total//n} cylinders × {fs.heads} heads × {fs.spt} × {fs.bps} bytes.'
             return hint
         except OSError: return 'IMG unavailable'
     def clear(self):
-        self.report=None; self.track_ids.clear(); self.tracks.delete(*self.tracks.get_children())
+        self.report=None; self.active_report=None; self.track_ids.clear(); self.tracks.delete(*self.tracks.get_children())
     def load_choice(self):
         p=next((p for p in self.paths if p.name==self.choice.get()),None)
         if p: self.load(p)
@@ -44,11 +67,29 @@ class HealthPanel:
             p=Path(p); self.paths=[x for x in self.paths if x.name!=p.name]+[p]; self.combo.configure(values=[x.name for x in self.paths]); self.choice.set(p.name); self.load(p)
     def load(self,p):
         self.clear()
-        try:
-            r=read_imd(p); self.report=r; self.summary.set(f'{p.name} — {r.status}\n{r.geometry}\n{r.sectors:,} recorded sectors • {r.missing:,} unavailable • {r.errors:,} CRC errors • {r.deleted:,} deleted marks\n{r.available_bytes:,}/{r.nominal_bytes:,} recorded bytes have data (includes CRC-error data).'+('\nLayout: '+'; '.join(r.warnings) if r.warnings else '')+'\n'+self.hint())
+        image = self.image
+        self.active_report = p
+        self.summary.set('Reading IMD capture…')
+
+        def still_selected():
+            return self.image == image and self.active_report == p
+
+        def received(r):
+            if not still_selected():
+                return
+            self.report=r; self.summary.set(f'{p.name} — {r.status}\n{r.geometry}\n{r.sectors:,} recorded sectors • {r.missing:,} unavailable • {r.errors:,} CRC errors • {r.deleted:,} deleted marks.\n{r.available_bytes:,}/{r.nominal_bytes:,} recorded bytes have data (includes CRC-error data).'+('\nLayout: '+'; '.join(r.warnings) if r.warnings else '')+'\n'+self.hint())
             for t in r.tracks:
                 item=self.tracks.insert('','end',text=f'{t.cylinder}/{t.head}',values=(MODES[t.mode],len(t.sectors),t.missing,t.errors,t.deleted),tags=('issue',) if t.missing or t.errors else ('review',) if t.duplicate_ids or not t.sectors else ()); self.track_ids[item]=t
-        except (OSError,ValueError) as e: self.summary.set(f'{p.name}: IMD parse/read failure — {e}\n'+self.hint())
+
+        def failed(error):
+            if still_selected():
+                self.summary.set(f'{p.name}: IMD parse/read failure — {error}\n'+self.hint())
+
+        def submit():
+            if still_selected() and not self.app.background('health-report',lambda:read_imd(p),received,failed):
+                self.frame.after(75,submit)
+        submit()
+
     def sector_detail(self):
         sel=self.tracks.selection(); t=self.track_ids.get(sel[0]) if sel else None
         if not t: return

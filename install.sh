@@ -9,7 +9,7 @@ if ! command -v dosbox >/dev/null && ! command -v dosbox-x >/dev/null && ! comma
 fi
 app="$HOME/.local/share/floppy-archive-explorer/app"
 mkdir -p "$app" "$HOME/.local/bin" "$HOME/.local/share/applications"
-install -m 644 explorer.py fat12.py session.py archive_index.py capture_health.py health_ui.py historical.py platform_support.py emulator_profiles.py emulator_ui.py box86.py content_index.py recovery.py dos_backup.py advanced_ui.py catalog.py catalog_ui.py machine_profiles.py machine_ui.py "$app/"
+install -m 644 explorer.py fat12.py session.py archive_index.py capture_health.py health_ui.py historical.py platform_support.py emulator_profiles.py emulator_ui.py box86.py content_index.py recovery.py dos_backup.py advanced_ui.py catalog.py catalog_ui.py machine_profiles.py machine_ui.py collections_model.py catalog_store.py migration.py groups.py collection_browser.py collection_ui.py group_ui.py appearance.py "$app/"
 cat > "$HOME/.local/bin/floppy-archive-explorer" <<'EOF'
 #!/bin/sh
 exec python3 "$HOME/.local/share/floppy-archive-explorer/app/explorer.py" "$@"

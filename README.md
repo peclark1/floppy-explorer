@@ -1,5 +1,55 @@
 # Floppy Archive Explorer — 0.12
 
+## v0.13 release notes
+
+- Named collections keep disk identities relative to the archive root. Configure a
+  standalone catalog or open the same JSON catalog from different SMB clients.
+- The disk browser offers **Folders**, **Groups**, and **All disks**. Search by media
+  name, path or group name. Use Ctrl-click and Shift-click to select disks. The browser labels the active disk
+  when multiple disks are selected.
+- Use the browser context menu or **Archive management → Disk groups** to create
+  packages, add or remove members, reorder disks, and assign volume numbers or roles.
+  A disk can belong to several groups. Missing expected volumes and unavailable
+  cataloged images have separate labels. Deleting a group preserves every image.
+- Use the **Appearance** selector for System, Light or Dark. Changes apply immediately
+  and persist on the current host. System follows GNOME or Windows appearance when
+  detection is available, and falls back to Light. Native system dialogs may use the
+  OS appearance. See the [light screenshot](docs/screenshots/v013-light.png) and
+  [dark screenshot](docs/screenshots/v013-dark.png).
+
+### Set up a collection
+
+Use **Collections** to select the directory of images and a dedicated catalog directory
+outside the archive. Select **local** for host-only storage or **shared** for SMB.
+Choose **Create catalog** for a new collection and **Open / switch** for an existing
+one. Give each machine the local mount paths it uses to reach the same collection.
+See [the catalog format and concurrency protocol](docs/catalog-v013.md) and the
+[TrueNAS deployment guide](docs/deploy-v013.md) for mount requirements, copy and
+migration examples, backup and recovery.
+
+The status bar shows media and catalog connections independently. **Connection
+details** shows the catalog path and most recent connection error. An unavailable
+catalog keeps its last in-memory snapshot visible as stale and read-only. The app
+will prompt you to retry a write if another instance has advanced the catalog revision.
+Standalone catalogs are available without SMB.
+
+### Migrate metadata and upgrade
+
+Install with the existing Linux or Windows installer. v0.13 reads host preferences
+from the legacy state on first launch, then writes a separate preferences file.
+Emulator configuration and workspaces stay in place. To carry forward shared metadata,
+make a copy of `state.json` and use **Archive management → Migrate v0.12**. Set source
+root aliases where necessary and review additions, unresolved references, duplicates
+and conflicts before applying. Portable v0.12 and v0.13 exports are also importable
+through the same archive management dialog.
+
+v0.13 has no offline catalog editing or persistent offline cache. Live shared writes
+require SMB server byte locks and coherent caching. An archive file is still browsable
+without a shared catalog when its media root is reachable. Changes to existing legacy
+state files after the first v0.13 launch require a new import. Groups do not infer disk
+order or launch a group automatically.
+
+
 ## v0.12 — restored release and display scaling
 
 This release restores the complete v0.11 development package to GitHub, preserving the existing archive management, historical filesystem and emulator features. Treeview rows now follow the active theme's actual font line height, with six pixels of padding and a minimum height of 26 pixels. This applies to the main disk and file lists and other dialogs using the shared Treeview style. No system-wide font or display settings need to be changed.
