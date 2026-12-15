@@ -223,3 +223,40 @@ class BrowserGUITests(unittest.TestCase):
                 self.assertLessEqual(child.winfo_rootx()+child.winfo_width(),
                                      dialog.winfo_rootx()+dialog.winfo_width())
                 dialog.destroy()
+
+    def test_invalid_saved_pane_position_and_collapsed_sash_recovery(self):
+        import json
+        app = self.app
+        self.win.update()
+        self.assertGreaterEqual(app.panes.winfo_width(), 600)
+        for invalid in (0, -10, 100000, None):
+            app._pane_ready = False
+            app._saved_pane = invalid
+            app.restore_pane()
+            self.win.update()
+            self.assertGreaterEqual(app.panes.sashpos(0), 260)
+            self.assertLessEqual(app.panes.sashpos(0), app.panes.winfo_width() - 320)
+            self.assertGreater(app.disks.winfo_width(), 100)
+        app.panes.sashpos(0, 0)
+        app.finish_pane_resize()
+        self.win.update()
+        saved = json.loads(app.preference_file.read_text())
+        self.assertGreaterEqual(saved['browser_dimensions']['pane'], 260)
+        app.panes.sashpos(0, app.panes.winfo_width())
+        app.finish_pane_resize()
+        self.assertLessEqual(app.panes.sashpos(0), app.panes.winfo_width() - 320)
+
+    def test_valid_saved_pane_restored_before_preferences_are_rewritten(self):
+        import json
+        app = self.app
+        self.win.update()
+        app._pane_ready = False
+        app._saved_pane = 380
+        app.state['browser_dimensions']['pane'] = 380
+        app.panes.sashpos(0, 0)
+        app.save_state()
+        self.assertEqual(json.loads(app.preference_file.read_text())['browser_dimensions']['pane'], 380)
+        app.restore_pane()
+        self.win.update()
+        self.assertEqual(app.panes.sashpos(0), 380)
+
