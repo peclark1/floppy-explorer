@@ -100,7 +100,7 @@ def box86_start(app, images, profile, preserve=True, parent=None):
 
 
 def box86_dialog(app, quick=False, *, first=None):
-    from boot_library import assignment, entry_path
+    from boot_library import assignment, entry_path, preferred_boot_id
     from boot_ui import library_picker
     from box86 import discover_vms, vm_directory, DRIVES, fields, read_cfg, drive_for, SECTION
     first = first or app.current
@@ -127,7 +127,8 @@ def box86_dialog(app, quick=False, *, first=None):
     if quick and saved.get('auto_mount'):
         try:
             method = saved.get('startup', 'Boot selected disk')
-            identifier = saved.get('boot_disk') or app.state.get('default_boot_disks', {}).get(app.collection.id)
+            identifier = preferred_boot_id(app.catalog_data.get('boot_disks', {}),
+                saved.get('boot_disk') or app.state.get('default_boot_disks', {}).get(app.collection.id))
             master = boot_path(identifier) if method == 'Boot from library' else None
             other = None
             if saved.get('additional_disk'):
