@@ -2,6 +2,8 @@
 
 ## v0.13.1 release notes
 
+- **Rename file…** in the disk browser changes one selected image's actual filename within its existing directory. It retains the extension, refuses collisions, moves shared image/group/boot-library references, and updates applicable SHA256SUMS filename entries without changing the image bytes. The source is retained until the new copy has been verified and the catalog revision published. If interrupted, inspect both names before retrying. Original capture folder names, capture history, companion images and other computers' local preferences are unchanged. Close other archive editors, pause capture/backup jobs and correct the corresponding staging filename and checksum references separately before the next publish; otherwise the old name can reappear. Refresh the browser on other computers after renaming.
+
 - Single-image capture folders select their disk directly. Multi-image folders retain their children. The browser sorts numbers naturally and remembers expanded rows, pane widths and column widths. Use **Emulator settings** to hide extra child rows for single-image capture folders.
 - Group actions work from headings and member disks. When an edit cannot save, Explorer reports the catalog status. Launch and editing dialogs use visible action footers with scrollable forms.
 - **Boot disks** opens a collection library. Add an archive reference or copy a user-owned image, record its platform and emulator compatibility, and mark it known-good after testing. The preferred boot disk is a local setting. Emulators work on disposable copies of library masters and archived images.
