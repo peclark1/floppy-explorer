@@ -83,6 +83,8 @@ class App(CollectionBrowser):
         q=ttk.Frame(left); q.pack(fill='x',pady=6); ttk.Entry(q,textvariable=self.search).pack(side='left',fill='x',expand=True); combo=ttk.Combobox(q,textvariable=self.filter,values=('All disks','Favorites','Recent'),state='readonly',width=11); combo.pack(side='left',padx=(5,0)); combo.bind('<<ComboboxSelected>>',lambda e:self.populate()); self.search.trace_add('write',lambda *_:self.populate())
         self.disks=self.tree(left,('size',),('Size',),('Disk / image',),horizontal=True)
         sizes=self.state.get('browser_dimensions',{})
+        self._saved_pane = sizes.get('pane')
+        self._pane_ready = False
         self.disks.column('#0',width=sizes.get('name',410),stretch=False)
         self.disks.column('size',width=sizes.get('size',80),anchor='e',stretch=False)
         self.disks.configure(selectmode='extended')
@@ -92,7 +94,8 @@ class App(CollectionBrowser):
         self.disks.bind('<<TreeviewOpen>>',self.disk_expansion_event)
         self.disks.bind('<<TreeviewClose>>',self.disk_expansion_event)
         self.disks.bind('<ButtonRelease-1>',lambda event:self.win.after_idle(self.save_state),add='+')
-        self.panes.bind('<ButtonRelease-1>',lambda event:self.win.after_idle(self.save_state),add='+')
+        self.panes.bind('<ButtonRelease-1>',lambda event:self.win.after_idle(self.finish_pane_resize),add='+')
+        self.panes.bind('<Configure>',lambda event:self.win.after_idle(self.restore_pane),add='+')
         self.win.after_idle(self.restore_pane)
         self.disks.bind('<Motion>',self.disk_tooltip)
         self.disks.bind('<Leave>',self.dismiss_disk_tooltip)
@@ -151,10 +154,26 @@ class App(CollectionBrowser):
         self.populate()
 
     def restore_pane(self):
-        location = self.state.get('browser_dimensions', {}).get('pane')
-        self.win.update_idletasks()
-        if location is not None:
-            self.panes.sashpos(0, min(location, max(260, self.panes.winfo_width() - 300)))
+        # Tk can report a zero-width sash during initial widget layout.
+        width = self.panes.winfo_width()
+        if width < 600:
+            return
+        low, high = 260, width - 320
+        current = self.panes.sashpos(0)
+        if not self._pane_ready:
+            location = self._saved_pane
+            if type(location) is not int or location < low or location > high:
+                location = round(width * .40)
+            self._pane_ready = True
+        else:
+            location = current
+        location = max(low, min(location, high))
+        if current != location:
+            self.panes.sashpos(0, location)
+
+    def finish_pane_resize(self):
+        self.restore_pane()
+        self.save_state()
 
     def disk_expansion_event(self, event=None):
         def remember():
@@ -208,7 +227,8 @@ class App(CollectionBrowser):
     def save_state(self):
         self.state['root'] = str(self.root)
         self.state['geometry'] = self.win.geometry()
-        if hasattr(self, 'disks') and self.panes.winfo_width() > 1:
+        if getattr(self, '_pane_ready', False) and self.panes.winfo_width() >= 600:
+            self.restore_pane()
             self.state['browser_dimensions'] = dict(name=self.disks.column('#0','width'),
                 size=self.disks.column('size','width'),pane=self.panes.sashpos(0))
         if self.current:
