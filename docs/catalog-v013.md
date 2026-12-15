@@ -107,3 +107,23 @@ An interrupted publication can leave an unreferenced imported master. Include
 an imported master. Portable format v3 carries definitions and omits image bytes.
 Restore imported masters under their UUID filenames before applying an export to
 another catalog. The import preview reports missing or mismatched masters.
+
+## Directory-backed boot disks in schema 3
+
+The Boot Disk Library can use an existing directory of master images without copying
+or renaming them. Use Choose directory on each host to configure its local path to the
+same directory. The path is a host-local collection preference; shared entries hold
+only a single filename (kind `directory`), a stable UUID, and a SHA-256 baseline.
+Files are discovered when the library opens or Refresh library is selected. Discovery
+adds missing definitions but never replaces edits or an existing checksum. An image
+whose bytes change is rejected at launch until the library definition is explicitly
+reviewed. Removing a directory entry leaves the file in place, so the next scan can
+rediscover it. New entries are Unverified even when a standard image size is recognized.
+
+The first discovery that adds entries requires explicit approval to upgrade to schema 3;
+existing schema 1 and 2 catalogs and imported masters are supported. Upgrade all clients
+before using schema 3. Portable format v4 carries directory-backed definitions, not the
+source files or machine-specific directory settings. Configure the source directory
+before importing an export. Back up the external boot disk directory separately along
+with the catalog and any imported masters. Emulator launches continue to use disposable
+working copies.
