@@ -436,11 +436,10 @@ def _capture_snapshot(folder):
     return entries
 
 
-def _copy_renamed_capture(folder, target, mapping, directories, label):
+def _copy_renamed_capture(folder, target, mapping, directories, label, renamed_at):
     """Create a verified replacement; leave every original file untouched."""
     import hashlib
     import json
-    from datetime import datetime, timezone
     from catalog import HASH
     from boot_library import image_digest
 
@@ -500,7 +499,7 @@ def _copy_renamed_capture(folder, target, mapping, directories, label):
             'previous_label': document.get('label', folder.name),
             'previous_folder': folder.name,
             'previous_manifest_sha256': original[old],
-            'renamed_at': datetime.now(timezone.utc).isoformat(),
+            'renamed_at': renamed_at,
         }]
         updated['label'] = label
         destination = target / new
@@ -544,15 +543,19 @@ def _copy_renamed_capture(folder, target, mapping, directories, label):
 
 def rename_capture(collection, store, old, name, revision, *, staging_root=None, label=None):
     """Publish renamed capture references before removing verified source copies."""
+    from datetime import datetime, timezone
     source = collection.path(old)
     folder = source.parent
+    if not source.is_file():
+        raise ValueError('The selected disk image is unavailable.')
     target, mapping, directories = capture_rename_plan(collection.media_root, folder, name)
     label = label or name
     plans = [(folder, target, mapping, directories)]
     if staging_root is not None:
         root = Path(staging_root).expanduser().resolve()
         staged = root / folder.relative_to(collection.media_root)
-        if not root.is_dir() or root == collection.media_root.resolve():
+        media_root = collection.media_root.resolve()
+        if not root.is_dir() or root.is_relative_to(media_root) or media_root.is_relative_to(root):
             raise ValueError('Choose the separate local capture staging root.')
         if staged.exists() or staged.is_symlink():
             other, files, dirs = capture_rename_plan(root, staged, name)
@@ -596,10 +599,11 @@ def rename_capture(collection, store, old, name, revision, *, staging_root=None,
                 entry['image']['path'] = translate(entry['image']['path'])
 
     verified = []
+    renamed_at = datetime.now(timezone.utc).isoformat()
 
     def prepare(_directory):
         for before, after, files, dirs in plans:
-            original, replacement = _copy_renamed_capture(before, after, files, dirs, label)
+            original, replacement = _copy_renamed_capture(before, after, files, dirs, label, renamed_at)
             verified.append((before, after, original, replacement))
 
     def finish():
@@ -696,6 +700,11 @@ def rename_capture_dialog(app, path):
                 app.error(error)
                 return
         else:
+            if not messagebox.askyesno('Staging capture not found',
+                    'No matching old capture was found under the selected staging root. '
+                    'Verify that this is the correct root and that no old staging copy will be republished. Continue?',
+                    parent=app.win):
+                return
             changes.append('No matching old capture found under selected staging root.')
     preview = f'{folder.name} → {target.name}\n' + '\n'.join(changes)
     if not messagebox.askokcancel('Rename entire archive',
