@@ -393,3 +393,28 @@ class BootLibraryTests(unittest.TestCase):
         self.assertEqual(image.read_bytes(), b'changed after capture')
         self.assertEqual(self.store.open().data['revision'], 0)
 
+    def test_86box_explicit_confirmation_survives_stale_preference_saves(self):
+        import json
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        from emulator_ui import box86_start, launch_confirmation_enabled, save_launch_confirmation
+        preference = Path(self.directory) / 'preferences-v013.json'
+        preference.write_text(json.dumps({'confirm_86box_launch': False}))
+        app = SimpleNamespace(state={'confirm_86box_launch': True}, session=None,
+                              preference_file=preference, root=self.collection.media_root,
+                              win=Mock(), digest_file=image_digest, status=Mock(),
+                              save_state=Mock(), poll=Mock())
+        self.assertFalse(launch_confirmation_enabled(app))
+        save_launch_confirmation(app, False)
+        # A stale instance overwrites the ordinary preferences, but not the explicit choice.
+        preference.write_text(json.dumps({'confirm_86box_launch': True}))
+        app.state['confirm_86box_launch'] = True
+        self.assertFalse(launch_confirmation_enabled(app))
+        with patch('emulator_ui.messagebox.askokcancel') as prompt, \
+                patch('emulator_ui.ExternalSession'):
+            self.assertTrue(box86_start(app, [self.boot], {'kind': '86Box'}, False))
+            prompt.assert_not_called()
+        save_launch_confirmation(app, True)
+        app.state['confirm_86box_launch'] = False
+        self.assertTrue(launch_confirmation_enabled(app))
+
