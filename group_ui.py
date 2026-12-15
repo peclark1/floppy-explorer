@@ -365,6 +365,373 @@ def rename_file_dialog(app, path):
         app.error('Another catalog operation is saving. Try again after it finishes.')
 
 
+
+def capture_rename_plan(root, folder, name):
+    """Plan a complete capture rename without touching the filesystem."""
+    from collections_model import relative_name
+    from platform_support import validate_windows_paths
+    from catalog import MEDIA
+
+    root, folder = Path(root), Path(folder)
+    if not name or name != name.strip() or '/' in name or '\\' in name:
+        raise ValueError('Enter a new capture folder name, not a path.')
+    relative_name(name)
+    if folder == root or not folder.is_relative_to(root) or folder.resolve() != root.resolve() / folder.relative_to(root):
+        raise ValueError('Select a capture folder inside the archive.')
+    if name.casefold() == folder.name.casefold():
+        raise ValueError('Choose a different capture name (case-only changes are not supported).')
+    if not folder.is_dir() or not any((folder / marker).is_file() for marker in ('archive.json', 'SHA256SUMS')):
+        raise ValueError('This is not a recognized capture folder (archive.json or SHA256SUMS required).')
+    target = folder.with_name(name)
+    if any(p.name.casefold() == name.casefold() for p in folder.parent.iterdir()):
+        raise FileExistsError('A destination capture folder already exists: ' + str(target))
+    # A parent checksum manifest could describe this whole capture. Do not invalidate it.
+    for parent in folder.parents:
+        if not parent.is_relative_to(root):
+            break
+        if (parent / 'SHA256SUMS').exists():
+            raise ValueError('A parent SHA256SUMS exists; review it before renaming: ' + str(parent))
+
+    def component(part):
+        old = folder.name
+        if part.casefold().startswith(old.casefold()) and part[len(old):len(old)+1] in ('-', '_', '.'):
+            return name + part[len(old):]
+        return part
+
+    mapping = {}
+    directories = []
+    for item in sorted(folder.rglob('*')):
+        if item.is_symlink() or item.resolve() != folder.resolve() / item.relative_to(folder):
+            raise ValueError('Capture contains a symbolic link or junction: ' + str(item))
+        rel = item.relative_to(folder)
+        new = Path(*(component(part) for part in rel.parts))
+        if item.is_dir():
+            directories.append((rel, new))
+        elif item.is_file():
+            mapping[rel] = new
+        else:
+            raise ValueError('Unsupported capture entry: ' + str(item))
+    if not any(path.suffix.lower() in MEDIA for path in mapping):
+        raise ValueError('No disk images were found in this capture.')
+    destinations = [new.as_posix() for _, new in directories] + [new.as_posix() for new in mapping.values()]
+    validate_windows_paths(destinations)
+    if len(set(p.casefold() for p in destinations)) != len(destinations):
+        raise ValueError('The proposed names collide.')
+    return target, mapping, directories
+
+
+def _capture_snapshot(folder):
+    """Fingerprint every regular file, including manifests and logs."""
+    from boot_library import image_digest
+    entries = {}
+    for path in folder.rglob('*'):
+        if path.is_symlink() or path.resolve() != folder.resolve() / path.relative_to(folder):
+            raise ValueError('Capture contains a link: ' + str(path))
+        if path.is_dir():
+            entries[path.relative_to(folder)] = None
+        elif path.is_file():
+            entries[path.relative_to(folder)] = image_digest(path)
+        else:
+            raise ValueError('Unexpected capture entry: ' + str(path))
+    return entries
+
+
+def _copy_renamed_capture(folder, target, mapping, directories, label):
+    """Create a verified replacement; leave every original file untouched."""
+    import hashlib
+    import json
+    from datetime import datetime, timezone
+    from catalog import HASH
+    from boot_library import image_digest
+
+    original = _capture_snapshot(folder)
+    target.mkdir()  # exclusive: never replace an existing capture
+    renamed = {old.as_posix(): new.as_posix() for old, new in mapping.items()}
+    for old, new in directories:
+        (target / new).mkdir(parents=True, exist_ok=True)
+
+    def rewrite(value, manifest_parent):
+        if isinstance(value, list):
+            return [rewrite(item, manifest_parent) for item in value]
+        if isinstance(value, dict):
+            return {key: rewrite(item, manifest_parent) for key, item in value.items()}
+        if not isinstance(value, str):
+            return value
+        # Match complete path references, not arbitrary prose or historic command logs.
+        for old, new in renamed.items():
+            relative = (folder / old)
+            try:
+                local = relative.relative_to(manifest_parent).as_posix()
+            except ValueError:
+                local = None
+            if value == old:
+                return new
+            if local is not None and value == local:
+                return (target / new).relative_to(target / manifest_parent.relative_to(folder)).as_posix()
+            suffix = '/' + folder.name + '/' + old
+            if value.endswith(suffix):
+                return value[:-len(suffix)] + '/' + target.name + '/' + new
+        return value
+
+    # Copy non-manifest files verbatim first. Capture logs intentionally retain history.
+    for old, new in mapping.items():
+        if old.name in ('archive.json', 'SHA256SUMS'):
+            continue
+        destination = target / new
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(folder / old, destination)
+        if image_digest(destination) != original[old]:
+            raise ValueError('Copy verification failed: ' + str(old))
+
+    for old, new in mapping.items():
+        if old.name != 'archive.json':
+            continue
+        source = folder / old
+        if source.stat().st_size > 2_000_000:
+            raise ValueError('Oversized archive manifest: ' + str(source))
+        document = json.loads(source.read_text(encoding='utf-8-sig'))
+        if not isinstance(document, dict):
+            raise ValueError('Invalid archive manifest: ' + str(source))
+        history = document.get('rename_history', [])
+        if not isinstance(history, list):
+            raise ValueError('Invalid capture rename history')
+        updated = rewrite(document, source.parent)
+        updated['rename_history'] = history + [{
+            'previous_label': document.get('label', folder.name),
+            'previous_folder': folder.name,
+            'previous_manifest_sha256': original[old],
+            'renamed_at': datetime.now(timezone.utc).isoformat(),
+        }]
+        updated['label'] = label
+        destination = target / new
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_text(json.dumps(updated, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
+
+    # SHA256SUMS can contain archive.json itself. Verify old recorded hashes;
+    # retain media/log hashes and recalculate only rewritten manifest hashes.
+    for old, new in mapping.items():
+        if old.name != 'SHA256SUMS':
+            continue
+        source = folder / old
+        if source.stat().st_size > 8_000_000:
+            raise ValueError('Oversized checksum manifest: ' + str(source))
+        lines = []
+        for line in source.read_text(encoding='utf-8-sig').splitlines():
+            match = HASH.fullmatch(line)
+            if not match:
+                raise ValueError('Malformed checksum entry: ' + str(source))
+            expected, file = match.groups()
+            candidate = old.parent / Path(file)
+            if candidate not in mapping or candidate.name == 'SHA256SUMS':
+                raise ValueError('Checksum refers outside the capture or to an unsupported file: ' + file)
+            if original[candidate] != expected.lower():
+                raise ValueError('Existing checksum mismatch: ' + str(candidate))
+            destination = mapping[candidate]
+            relative = destination.relative_to(new.parent).as_posix()
+            actual = image_digest(target / destination)
+            if candidate.name != 'archive.json' and actual != expected.lower():
+                raise ValueError('Captured bytes changed: ' + str(candidate))
+            lines.append((actual if candidate.name == 'archive.json' else expected) + line[64:66] + relative)
+        (target / new).write_text('\n'.join(lines) + '\n', encoding='utf-8')
+    if _capture_snapshot(folder) != original:
+        raise ValueError('The capture changed while it was being copied.')
+    verified = _capture_snapshot(target)
+    for old, new in mapping.items():
+        if old.name not in ('archive.json', 'SHA256SUMS') and verified.get(new) != original[old]:
+            raise ValueError('Capture verification failed: ' + str(old))
+    return original, verified
+
+
+def rename_capture(collection, store, old, name, revision, *, staging_root=None, label=None):
+    """Publish renamed capture references before removing verified source copies."""
+    source = collection.path(old)
+    folder = source.parent
+    target, mapping, directories = capture_rename_plan(collection.media_root, folder, name)
+    label = label or name
+    plans = [(folder, target, mapping, directories)]
+    if staging_root is not None:
+        root = Path(staging_root).expanduser().resolve()
+        staged = root / folder.relative_to(collection.media_root)
+        if not root.is_dir() or root == collection.media_root.resolve():
+            raise ValueError('Choose the separate local capture staging root.')
+        if staged.exists() or staged.is_symlink():
+            other, files, dirs = capture_rename_plan(root, staged, name)
+            plans.append((staged, other, files, dirs))
+        else:
+            # A previously renamed staging copy is also acceptable if its old path is absent.
+            if staged.with_name(name).exists():
+                raise ValueError('A renamed staging folder already exists. Review it before continuing.')
+    old_prefix = folder.relative_to(collection.media_root).as_posix() + '/'
+    new_prefix = target.relative_to(collection.media_root).as_posix() + '/'
+    paths = {old_prefix + p.as_posix(): new_prefix + q.as_posix() for p, q in mapping.items()}
+
+    def translate(value):
+        if value is None:
+            return None
+        if value in paths:
+            return paths[value]
+        if value.startswith(old_prefix):
+            # Preserve missing historical entries, translating the directory only.
+            return new_prefix + value[len(old_prefix):]
+        return value
+
+    def edit(data):
+        referenced = set(data['images'])
+        referenced.update(m['path'] for g in data['groups'].values() for m in g['members'] if m['path'])
+        referenced.update(e['image']['path'] for e in data.get('boot_disks', {}).values()
+                          if e['image']['kind'] == 'archive')
+        referenced.update(p for item in data['images'].values() for p in item.get('catalog_documents', []))
+        if any(p.casefold().startswith(new_prefix.casefold()) for p in referenced):
+            raise ValueError('The destination capture is already referenced by the catalog.')
+        data['images'].setdefault(old, {})
+        data['images'] = {translate(p): item for p, item in data['images'].items()}
+        for item in data['images'].values():
+            if 'catalog_documents' in item:
+                item['catalog_documents'] = list(dict.fromkeys(translate(p) for p in item['catalog_documents']))
+        for group in data['groups'].values():
+            for member in group['members']:
+                member['path'] = translate(member['path'])
+        for entry in data.get('boot_disks', {}).values():
+            if entry['image']['kind'] == 'archive':
+                entry['image']['path'] = translate(entry['image']['path'])
+
+    verified = []
+
+    def prepare(_directory):
+        for before, after, files, dirs in plans:
+            original, replacement = _copy_renamed_capture(before, after, files, dirs, label)
+            verified.append((before, after, original, replacement))
+
+    def finish():
+        try:
+            # Validate all copies before deleting any originals. Remove staging first.
+            for before, after, original, replacement in verified:
+                if _capture_snapshot(before) != original or _capture_snapshot(after) != replacement:
+                    raise ValueError('A capture changed during rename: ' + str(before))
+            for before, after, original, replacement in reversed(verified):
+                for path in sorted(original, key=lambda p: len(p.parts), reverse=True):
+                    item = before / path
+                    if original[path] is None:
+                        item.rmdir()
+                    else:
+                        item.unlink()
+                before.rmdir()
+        except (OSError, ValueError) as error:
+            return 'Renamed capture is cataloged; cleanup is incomplete. Review old and new folders: ' + str(error)
+        return ''
+
+    try:
+        snapshot = store.commit(revision, edit, prepare=prepare, finish=finish)
+    except (OSError, ValueError) as error:
+        if any(after.exists() for _, after, _, _ in plans):
+            raise ValueError('Rename interrupted. Original captures were retained; inspect the replacement folders before retrying: ' + str(error)) from error
+        raise
+    return snapshot, paths
+
+
+def rename_capture_dialog(app, path):
+    from tkinter import filedialog
+    if app.session:
+        app.error('Close the active emulator before renaming a capture.')
+        return
+    if reason := app.catalog_edit_error():
+        app.error(reason)
+        return
+    app.remember_note()
+    if app.note_drafts:
+        app.error('Save open note drafts before renaming a capture.')
+        return
+    old = app.disk_key(path)
+    if old is None:
+        app.error('Select an archived disk.')
+        return
+    collection = app.collection
+    folder = path.parent
+    # Reprocessed images live under a capture folder that has its own manifest.
+    while folder.parent != collection.media_root and folder.name.startswith('reprocess-'):
+        folder = folder.parent
+    name = simpledialog.askstring('Rename archive', 'Corrected capture folder name:',
+                                  initialvalue=folder.name, parent=app.win)
+    if not name or name == folder.name:
+        return
+    # The selected image must be within the capture selected for this operation.
+    # rename_capture accepts a representative image directly under the capture root.
+    if path.parent != folder:
+        representative = next((p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in ('.scp', '.img', '.imd', '.ima')), None)
+        if representative is None:
+            app.error('Select an image in the original capture folder.')
+            return
+        old = collection.identity(representative)
+    try:
+        target, mapping, _ = capture_rename_plan(collection.media_root, folder, name)
+    except (OSError, ValueError) as error:
+        app.error(error)
+        return
+    staging = None
+    if collection.mode == 'shared':
+        default = Path.home() / 'floppy-archives'
+        if messagebox.askyesno('Coordinate capture staging',
+                'Is the local capture staging directory accessible from this computer? '
+                'Choose its root to rename both copies together. If not, use DiskArchiving for a coordinated rename.',
+                parent=app.win):
+            chosen = filedialog.askdirectory(parent=app.win, title='Select local capture staging root',
+                                              initialdir=default if default.is_dir() else Path.home(), mustexist=True)
+            if not chosen:
+                return
+            staging = Path(chosen)
+        else:
+            if not messagebox.askyesno('Rename shared copy only',
+                    'Continue only if the old staging capture does not exist, or you will correct it before the next backup. '
+                    'Otherwise the old capture will reappear. Continue?', parent=app.win):
+                return
+    changes = [f'{p.as_posix()} → {q.as_posix()}' for p, q in mapping.items() if p != q]
+    if staging is not None:
+        staged = staging / folder.relative_to(collection.media_root)
+        if staged.exists():
+            try:
+                _, staged_mapping, _ = capture_rename_plan(staging.resolve(), staged.resolve(), name)
+                changes.append('Staging: ' + str(staged))
+                changes.extend(f'  {p.as_posix()} → {q.as_posix()}' for p, q in staged_mapping.items() if p != q)
+            except (OSError, ValueError) as error:
+                app.error(error)
+                return
+        else:
+            changes.append('No matching old capture found under selected staging root.')
+    preview = f'{folder.name} → {target.name}\n' + '\n'.join(changes)
+    if not messagebox.askokcancel('Rename entire archive',
+            preview + '\n\nCapture labels, checksums and catalog references will be updated. '
+            'Original image bytes and capture logs are preserved. Close other Explorer sessions and pause '
+            'capture/backup jobs before continuing.', parent=app.win):
+        return
+    store, revision = app.store, app.catalog_data['revision']
+    outcome = []
+
+    def work():
+        snapshot, paths = rename_capture(collection, store, old, name, revision, staging_root=staging)
+        outcome.append((snapshot.detail, paths))
+        return snapshot
+
+    def done():
+        detail, paths = outcome[0]
+        absolute = {str(collection.media_root / p): str(collection.media_root / q) for p, q in paths.items()}
+        for field in ('external_disk_profiles', 'emulator_associations', 'dosbox_startup'):
+            values = app.state.get(field, {})
+            for before, after in absolute.items():
+                if before in values and after not in values:
+                    values[after] = values.pop(before)
+        if 'recent' in app.state:
+            app.state['recent'] = list(dict.fromkeys(absolute.get(p, p) for p in app.state['recent']))
+        prefer = Path(absolute.get(str(path), str(target / path.name)))
+        app.refresh(prefer=prefer, done=app.save_state)
+        if detail:
+            messagebox.showwarning('Rename archive', detail, parent=app.win)
+
+    if reason := app.catalog_edit_error():
+        app.error(reason)
+    elif not app.ordered_catalog_write(work, done):
+        app.error('Another catalog operation is saving. Try again after it finishes.')
+
+
 def browser_menu(app, event):
     mouse = getattr(event, 'num', None) == 3
     row = app.disks.identify_row(event.y) if mouse else app.disks.focus()
@@ -436,6 +803,8 @@ def browser_menu(app, event):
         app.tabs.select(1)
         app.notes.focus_set()
 
+    command('Rename archive…', lambda: rename_capture_dialog(app, app.root.joinpath(*paths[0].split('/'))),
+            len(paths) == 1, edit=True)
     command('Rename file…', lambda: rename_file_dialog(app, app.root.joinpath(*paths[0].split('/'))),
             len(paths) == 1, edit=True)
     command('Create group from selected disks…', lambda: edit_group(app, paths=paths), bool(paths), edit=True)
