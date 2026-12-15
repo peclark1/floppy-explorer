@@ -71,10 +71,47 @@ def external_dialog(app):
         except ValueError as e: messagebox.showerror('Profile',str(e),parent=dlg)
     ttk.Button(footer,text='Launch',command=launch).pack(side='right'); ttk.Button(footer,text='Save profile',command=save).pack(side='right',padx=6); ttk.Button(footer,text='Cancel',command=dlg.destroy).pack(side='right')
 
+
+def launch_confirmation_enabled(app):
+    """Read the explicit machine-local choice, not a possibly stale UI snapshot."""
+    preference = getattr(app, 'preference_file', None)
+    if preference is not None:
+        for path in (preference.with_name('86box-launch-confirmation.json'), preference):
+            try:
+                value = json.loads(path.read_text(encoding='utf-8'))
+                if isinstance(value, dict):
+                    choice = value.get('confirm_86box_launch')
+                    if type(choice) is bool:
+                        return choice
+            except (OSError, ValueError):
+                pass
+    choice = app.state.get('confirm_86box_launch', True)
+    return choice if type(choice) is bool else True
+
+
+def save_launch_confirmation(app, enabled):
+    """Only an explicit settings save may replace this preference."""
+    from uuid import uuid4
+    if type(enabled) is not bool:
+        raise ValueError('Expected a boolean confirmation preference.')
+    path = app.preference_file.with_name('86box-launch-confirmation.json')
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name('.86box-confirm-' + uuid4().hex + '.tmp')
+    try:
+        with temporary.open('x', encoding='utf-8') as stream:
+            json.dump({'confirm_86box_launch': enabled}, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+    app.state['confirm_86box_launch'] = enabled
+
+
 # The everyday 86Box workflow is deliberately separate from advanced launch arguments.
 def box86_start(app, images, profile, preserve=True, parent=None):
     if app.session: return False
-    if app.state.get('confirm_86box_launch', True) and not messagebox.askokcancel(
+    if launch_confirmation_enabled(app) and not messagebox.askokcancel(
             'Start 86Box', 'Confirm the VM is closed elsewhere. Its virtual hard disks will remain writable.',
             parent=parent or app.win):
         return False
