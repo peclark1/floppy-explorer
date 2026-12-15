@@ -577,13 +577,14 @@ class App(CollectionBrowser):
         return boot_library_dialog(self)
 
     def emulator_settings(self):
+        from emulator_ui import launch_confirmation_enabled, save_launch_confirmation
         current = self.state.get('emulator')
         dlg = tk.Toplevel(self.win)
         dlg.title('Emulator settings')
         dlg.transient(self.win)
         frame, footer = dialog_layout(dlg)
         value = tk.StringVar(dlg, value=current or '')
-        confirm = tk.BooleanVar(dlg, value=self.state.get('confirm_86box_launch', True))
+        confirm = tk.BooleanVar(dlg, value=launch_confirmation_enabled(self))
         compact = tk.BooleanVar(dlg, value=self.state.get('compact_capture_folders', False))
         quick_method = tk.StringVar(dlg, value=self.state.get('dosbox_quick_method', 'Mount without booting'))
         ttk.Label(frame, text='DOSBox executable (blank = automatic detection)').pack(anchor='w')
@@ -615,7 +616,11 @@ class App(CollectionBrowser):
                 self.state['emulator'] = str(Path(path).resolve())
             else:
                 self.state.pop('emulator', None)
-            self.state['confirm_86box_launch'] = confirm.get()
+            try:
+                save_launch_confirmation(self, confirm.get())
+            except (OSError, ValueError) as error:
+                messagebox.showerror('Could not save 86Box preference', str(error), parent=dlg)
+                return
             self.state['compact_capture_folders'] = compact.get()
             self.state['dosbox_quick_method'] = quick_method.get()
             self.save_state()
