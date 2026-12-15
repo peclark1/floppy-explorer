@@ -4,14 +4,18 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, simpledialog
 from collections import Counter
-from catalog import scan,verify,portable,import_metadata,relative,inside,write_new,report_bytes,missing_volumes
+from catalog import scan,verify,write_new,report_bytes
+from collection_ui import migration_dialog, recover_catalog
+from group_ui import edit_group, delete_group
+from groups import group_title
+from migration import portable_document
 from health_ui import show_text
 
 def catalog_dialog(app):
     app.save_note(); root=app.root; w=tk.Toplevel(app.win); w.title('Archive management'); w.transient(app.win); w.grab_set(); w.geometry('1100x720'); frame=ttk.Frame(w,padding=10); frame.pack(fill='both',expand=True)
     status=tk.StringVar(value=str(root)); ttk.Label(frame,textvariable=status,wraplength=1000).pack(anchor='w'); tabs=ttk.Notebook(frame); tabs.pack(fill='both',expand=True,pady=6)
     inv=ttk.Frame(tabs,padding=8); integrity=ttk.Frame(tabs,padding=8); packages=ttk.Frame(tabs,padding=8); docs=ttk.Frame(tabs,padding=8)
-    for p,t in ((inv,'Capture inventory'),(integrity,'Integrity'),(packages,'Software packages'),(docs,'Documentation')): tabs.add(p,text=t)
+    for p,t in ((inv,'Capture inventory'),(integrity,'Integrity'),(packages,'Disk groups'),(docs,'Documentation')): tabs.add(p,text=t)
     tree=app.tree(inv,('label','status','geometry','media','bytes'),('Label','Recorded capture status','C/H/S/B','Media files','Bytes'),('Folder',)); tree.column('#0',width=200); tree.column('status',width=240); tree.column('label',width=170); tree.column('geometry',width=120); tree.column('media',width=120); tree.column('bytes',width=100,anchor='e')
     rows=[]; errors=[]; checkrows=[]; events=queue.Queue(); cancel=threading.Event(); busy=False
     def selected(tree):
@@ -35,79 +39,106 @@ def catalog_dialog(app):
             try: write_new(root,p,json.dumps({'results':checkrows,'scope':'listed SHA256SUMS entries only'},indent=2).encode()); status.set('Integrity report saved: '+p)
             except (OSError,ValueError) as e: app.error(e)
     bar=ttk.Frame(integrity); bar.pack(fill='x',pady=5); app.btn(bar,'Verify SHA256SUMS',lambda:start('verify')); app.btn(bar,'Export results',check_export)
-    ttk.Label(packages,text='Assign logical volume numbers yourself. A missing assignment or missing image is reported; disk labels alone are not evidence of sequence.',wraplength=950).pack(anchor='w')
-    pt=app.tree(packages,('expected','assigned','missing'),('Expected','Assigned','Missing / unavailable'),('Software package',)); pt.column('#0',width=260); pt.column('missing',width=390)
-    def pkgs(): return app.state.setdefault('catalog_packages',{})
+    pt=app.tree(packages,('type','publisher','platform'),('Type','Publisher','Platform'),('Disk group',))
+    pt.column('#0',width=340)
     def refresh_packages():
+        current_selection = pt.selection()
         pt.delete(*pt.get_children())
-        for name,p in sorted(pkgs().items()):
-            if p.get('root')!=str(root): continue
-            try: missing=missing_volumes(root,p); label=', '.join(map(str,missing[:30]))+(' …' if len(missing)>30 else '') or 'None'
-            except ValueError: label='Invalid path'
-            pt.insert('','end',iid=name,text=name,values=(p['expected'],len(p['volumes']),label))
-    def add_pkg():
-        name=simpledialog.askstring('Package','Software package name:',parent=w)
-        if not name or not name.strip(): return
-        name=name.strip()
-        if name in pkgs(): return messagebox.showerror('Package','Name already exists (possibly in another archive root).',parent=w)
-        n=simpledialog.askinteger('Package','Expected number of volumes:',minvalue=1,maxvalue=10000,parent=w)
-        if n: pkgs()[name]={'root':str(root),'expected':n,'volumes':{}}; app.save_state(); refresh_packages()
-    def assign():
-        name=selected(pt)
-        if not name: return
-        pkg=pkgs()[name]; n=simpledialog.askinteger('Volume','Volume number:',minvalue=1,maxvalue=pkg['expected'],parent=w)
-        if n is None: return
-        p=filedialog.askopenfilename(parent=w,initialdir=app.current.parent if app.current else root,filetypes=[('Disk image','*.img *.ima *.imd *.scp'),('All files','*')])
-        if not p: return
-        try:
-            r=relative(root,p); old=pkg['volumes'].get(str(n))
-            if old and not messagebox.askyesno('Replace volume',f'Replace {old}?',parent=w): return
-            pkg['volumes'][str(n)]=r; app.save_state(); refresh_packages()
-        except ValueError as e: app.error(e)
-    def view_pkg():
-        name=selected(pt)
-        if name:
-            p=pkgs()[name]; show_text(w,name,'\n'.join(f'{n}: {p["volumes"].get(str(n),"UNASSIGNED")}' for n in range(1,p['expected']+1)))
-    def remove_pkg():
-        name=selected(pt)
-        if name and messagebox.askyesno('Remove package','Remove grouping only? Archive files will not change.',parent=w): del pkgs()[name]; app.save_state(); refresh_packages()
-    bar=ttk.Frame(packages); bar.pack(fill='x',pady=5); app.btn(bar,'New package',add_pkg); app.btn(bar,'Assign volume…',assign); app.btn(bar,'View volumes',view_pkg); app.btn(bar,'Remove grouping',remove_pkg); pt.bind('<Double-1>',lambda e:view_pkg()); refresh_packages()
-    current=app.current; key=str(current) if current else None
-    ttk.Label(docs,text='Documentation links for '+(current.name if current else '(no selected image)')+'\nChoose existing label photos or scanned manuals inside the archive root. The explorer stores relative links, not copies, and never edits the documents.',wraplength=900).pack(anchor='w')
-    listing=tk.Listbox(docs); listing.pack(fill='both',expand=True,pady=5)
-    def links(): return app.state.setdefault('catalog_documents',{}).setdefault(key,[]) if key else []
+        for key, group in sorted(app.catalog_data['groups'].items(), key=lambda item:item[1]['name'].casefold()):
+            pt.insert('', 'end', iid=key, text=group_title(group),
+                      values=tuple(group.get(field,'') for field in ('type','publisher','platform')))
+        if current_selection and pt.exists(current_selection[0]):
+            pt.selection_set(current_selection[0])
+
+    def edit_selected():
+        key = selected(pt)
+        if key:
+            edit_group(app, w, key)
+
+    def delete_selected():
+        key = selected(pt)
+        if key and app.metadata_writable():
+            delete_group(app, key, w)
+
+    bar=ttk.Frame(packages); bar.pack(fill='x',pady=5)
+    app.btn(bar,'New group…',lambda:edit_group(app,w) if app.metadata_writable() else None)
+    app.btn(bar,'View / edit group…',edit_selected)
+    app.btn(bar,'Delete group…',delete_selected)
+    pt.bind('<Double-1>',lambda e:edit_selected())
+    current=app.current
+    ttk.Label(docs,text='Documentation and historical research for '+(current.name if current else '(no selected image)'),
+              wraplength=900).pack(anchor='w')
+    listing=tk.Listbox(docs,height=6); listing.pack(fill='x',pady=5)
+    ttk.Label(docs,text='Historical research').pack(anchor='w')
+    research=tk.Text(docs,height=6,wrap='word'); research.pack(fill='both',expand=True,pady=5)
+    research_base=app.disk_record(current).get('research','')
+    research.insert('1.0',research_base)
+    def links():
+        return app.disk_record(current).get('catalog_documents',[])
     def refresh_docs():
         listing.delete(0,'end')
-        for p in links(): listing.insert('end',p)
+        for path in links():
+            listing.insert('end',path)
     def link_doc():
-        if not key: return
-        p=filedialog.askopenfilename(parent=w,initialdir=current.parent,filetypes=[('Documents and images','*.pdf *.png *.jpg *.jpeg *.tif *.tiff *.webp *.txt'),('All files','*')])
-        if p:
+        if not current or not app.metadata_writable(): return
+        path=filedialog.askopenfilename(parent=w,initialdir=current.parent)
+        if path:
             try:
-                r=relative(root,p)
-                if r not in links(): links().append(r); app.save_state(); refresh_docs()
-            except ValueError: app.error('Documentation must already reside under the archive root to remain portable.')
+                name=app.collection.identity(Path(path))
+                if name not in links():
+                    app.set_disk_metadata(current,'catalog_documents',links()+[name],done=refresh_docs)
+            except (OSError,ValueError) as error: app.error(error)
     def open_doc():
-        s=listing.curselection()
-        if s:
-            try: app.open_path(inside(root,links()[s[0]]))
-            except ValueError as e: app.error(e)
+        indices=listing.curselection()
+        if indices:
+            try: app.open_path(app.collection.path(links()[indices[0]]))
+            except (OSError,ValueError) as error: app.error(error)
     def unlink_doc():
-        s=listing.curselection()
-        if s: links().pop(s[0]); app.save_state(); refresh_docs()
-    bar=ttk.Frame(docs); bar.pack(fill='x'); app.btn(bar,'Link document…',link_doc); app.btn(bar,'Open',open_doc); app.btn(bar,'Remove link',unlink_doc); refresh_docs(); listing.bind('<Double-1>',lambda e:open_doc())
+        indices=listing.curselection()
+        if current and indices:
+            updated=list(links()); updated.pop(indices[0])
+            app.set_disk_metadata(current,'catalog_documents',updated,done=refresh_docs)
+    def save_research():
+        nonlocal research_base
+        if not current or not app.metadata_writable(): return
+        value=research.get('1.0','end-1c')
+        saved=app.disk_record(current).get('research','')
+        if saved!=research_base and saved!=value:
+            if not messagebox.askyesno('Research changed','Replace the latest research with this draft?',parent=w):
+                return
+        def saved_research():
+            nonlocal research_base
+            research_base=value
+        app.set_disk_metadata(current,'research',value,done=saved_research)
+    bar=ttk.Frame(docs); bar.pack(fill='x',pady=5)
+    link_button=app.btn(bar,'Link document…',link_doc)
+    app.btn(bar,'Open',open_doc)
+    unlink_button=app.btn(bar,'Remove link',unlink_doc)
+    research_button=app.btn(bar,'Save research',save_research)
+    listing.bind('<Double-1>',lambda e:open_doc())
+    def update_controls():
+        if not w.winfo_exists(): return
+        enabled=bool(current and app.metadata_writable())
+        research.configure(state='normal' if enabled else 'disabled')
+        for button in (link_button,unlink_button,research_button):
+            button.state(['!disabled'] if enabled else ['disabled'])
+        w.after(300,update_controls)
+    update_controls()
     def export_meta():
-        app.save_note(); p=filedialog.asksaveasfilename(parent=w,initialdir=Path.home(),initialfile='floppy-catalog.json',defaultextension='.json')
-        if p:
-            try: write_new(root,p,json.dumps(portable(root,app.state),indent=2).encode()); status.set('Portable metadata exported: '+p)
-            except (OSError,ValueError) as e: app.error(e)
-    def import_meta():
-        p=filedialog.askopenfilename(parent=w,filetypes=[('Catalog JSON','*.json')])
+        if not app.catalog_revision_known and app.catalog_status!='recovery': return
+        p=filedialog.asksaveasfilename(parent=w,initialdir=Path.home(),initialfile='floppy-catalog.json',defaultextension='.json')
         if p:
             try:
-                if Path(p).stat().st_size>32_000_000: raise ValueError('Metadata file too large')
-                app.save_note(); n,conflicts=import_metadata(root,app.state,json.loads(Path(p).read_text(encoding='utf-8-sig'))); app.save_state(); app.note_id=None; app.refresh(prefer=app.current); refresh_packages(); refresh_docs(); show_text(w,'Metadata import',f'{n} values added; {len(conflicts)} conflicts retained locally.\n'+'\n'.join(conflicts))
+                write_new(root,p,json.dumps(portable_document(app.catalog_data),indent=2).encode())
+                status.set('Portable metadata exported: '+p)
             except (OSError,ValueError) as e: app.error(e)
+    def catalog_changed(event=None):
+        if w.winfo_exists():
+            refresh_packages()
+            refresh_docs()
+    binding=app.win.bind('<<CatalogChanged>>',catalog_changed,add='+')
+    refresh_packages()
+    refresh_docs()
     def start(kind):
         nonlocal busy
         if busy: return
@@ -135,6 +166,8 @@ def catalog_dialog(app):
                     status.set(('Partial verification • ' if cancel.is_set() else '')+(' • '.join(f'{v} {k}' for k,v in counts.items()) or 'No recorded checksums found'))
         except queue.Empty: pass
         w.after(100,drain)
-    bottom=ttk.Frame(frame); bottom.pack(fill='x'); app.btn(bottom,'Refresh inventory',lambda:start('scan')); app.btn(bottom,'Stop',cancel.set); app.btn(bottom,'Export metadata…',export_meta); app.btn(bottom,'Import metadata…',import_meta)
-    def close(): cancel.set(); w.destroy()
+    bottom=ttk.Frame(frame); bottom.pack(fill='x'); app.btn(bottom,'Refresh inventory',lambda:start('scan')); app.btn(bottom,'Stop',cancel.set); app.btn(bottom,'Export metadata…',export_meta); app.btn(bottom,'Import metadata…',lambda:migration_dialog(app,parent=w))
+    app.btn(bottom,'Migrate v0.12…',lambda:migration_dialog(app,legacy=True,parent=w))
+    app.btn(bottom,'Recover catalog…',lambda:recover_catalog(app,w))
+    def close(): cancel.set(); app.win.unbind('<<CatalogChanged>>',binding); w.destroy()
     app.btn(bottom,'Close',close); w.protocol('WM_DELETE_WINDOW',close); start('scan'); w.after(100,drain); return w

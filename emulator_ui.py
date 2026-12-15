@@ -14,7 +14,7 @@ def external_dialog(app):
         first=Path(selected)
     dlg=tk.Toplevel(app.win); dlg.title('Launch with another emulator'); dlg.transient(app.win); dlg.grab_set(); dlg.geometry('790x740')
     frame=ttk.Frame(dlg,padding=14); frame.pack(fill='both',expand=True)
-    key=str(first); profiles=app.state.setdefault('external_profiles',{}); per_disk=app.state.setdefault('external_disk_profiles',{}); saved=app.state.setdefault('emulator_associations',{}).get(key,'MAME')
+    key=str(first); profiles=app.state.setdefault('external_profiles',{}); per_disk=app.state.setdefault('external_disk_profiles',{}); saved=app.state.setdefault('emulator_associations',{}).get(key,app.disk_record(first).get('emulator','MAME'))
     if saved=='86Box': saved='MAME'
     kind=tk.StringVar(value=saved if saved in KINDS else 'MAME'); exe=tk.StringVar(); args=tk.StringVar(); preserve=tk.BooleanVar(value=True); vm_dir=tk.StringVar()
     row=ttk.Frame(frame); row.pack(fill='x'); ttk.Label(row,text='Emulator:').pack(side='left'); combo=ttk.Combobox(row,textvariable=kind,values=KINDS,state='readonly'); combo.pack(side='left',padx=8)
@@ -58,7 +58,7 @@ def external_dialog(app):
                 dlg.clipboard_clear(); dlg.clipboard_append(str(session.root)); dlg.update_idletasks()
                 messagebox.showinfo('Working disks',session.hint+'\n\n'+ '\n'.join(map(str,session.copies))+'\n\nWorking directory copied to clipboard. Mount these copies, not original images. Exit 86Box to remove the temporary copies.',parent=dlg)
             app.before=[app.digest_file(x) for x in session.copies] if preserve.get() else []
-            session.launch(); app.session=session; app.preserve=preserve.get(); profiles[kind.get()]=p; per_disk.setdefault(key,{})[kind.get()]=p; app.state.setdefault('emulator_associations',{})[key]=kind.get()
+            session.launch(); app.session=session; app.preserve=preserve.get(); profiles[kind.get()]=p; per_disk.setdefault(key,{})[kind.get()]=p; app.state.setdefault('emulator_associations',{})[key]=kind.get(); app.remember_emulator(first,kind.get())
             app.save_state(); app.status.set(kind.get()+' running — close it to return here'); app.win.after(400,app.poll); dlg.destroy()
         except (OSError,ValueError) as e:
             if session: session.cleanup()
@@ -66,7 +66,7 @@ def external_dialog(app):
     # Remember a profile without running it.
     def save():
         try:
-            p=validate_profile({'kind':kind.get(),'exe':exe.get().strip(),'args':json.loads(args.get()),'script':script.get('1.0','end-1c'),'vm_dir':vm_dir.get().strip()}); profiles[kind.get()]=p; per_disk.setdefault(key,{})[kind.get()]=p; app.state.setdefault('emulator_associations',{})[key]=kind.get(); app.save_state(); dlg.destroy()
+            p=validate_profile({'kind':kind.get(),'exe':exe.get().strip(),'args':json.loads(args.get()),'script':script.get('1.0','end-1c'),'vm_dir':vm_dir.get().strip()}); profiles[kind.get()]=p; per_disk.setdefault(key,{})[kind.get()]=p; app.state.setdefault('emulator_associations',{})[key]=kind.get(); app.remember_emulator(first,kind.get()); app.save_state(); dlg.destroy()
         except ValueError as e: messagebox.showerror('Profile',str(e),parent=dlg)
     ttk.Button(frame,text='Launch',command=launch).pack(side='right'); ttk.Button(frame,text='Save profile',command=save).pack(side='right',padx=6); ttk.Button(frame,text='Cancel',command=dlg.destroy).pack(side='right')
 
