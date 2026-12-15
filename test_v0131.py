@@ -131,3 +131,77 @@ class BootLibraryTests(unittest.TestCase):
             first.finish(True)
         self.assertIn('new_appearance = on', config.read_text())
         self.assertNotIn(working.name, config.read_text())
+
+    def test_physical_rename_preserves_catalog_and_checksum_references(self):
+        from group_ui import rename_archive_image
+        from groups import new_group
+        from catalog import verify
+        before = self.boot.read_bytes()
+        checksum = image_digest(self.boot)
+        manifest = self.boot.parent / 'SHA256SUMS'
+        manifest.write_text(f'{checksum}  boot.img\n')
+        group = new_group('DOS disks', ['boot.img', 'data.img'])
+        entry = new_boot_disk('DOS boot', 'archive', 'boot.img')
+
+        def add(data):
+            enable_library(data)
+            data['groups'][group['id']] = group
+            data['boot_disks'][entry['id']] = entry
+            data['images']['boot.img'] = {'notes': 'Keep this note', 'favorite': True,
+                                          'checksums': checksum}
+            data['images']['data.img'] = {'catalog_documents': ['boot.img']}
+
+        self.store.commit(0, add)
+        result = rename_archive_image(self.collection, self.store, 'boot.img',
+                                      'Corrected name.img', 1)
+        target = self.boot.with_name('Corrected name.img')
+        self.assertEqual(result.detail, '')
+        self.assertEqual(target.read_bytes(), before)
+        self.assertFalse(self.boot.exists())
+        self.assertEqual(result.data['revision'], 2)
+        self.assertNotIn('boot.img', result.data['images'])
+        self.assertEqual(result.data['images']['Corrected name.img']['notes'], 'Keep this note')
+        self.assertTrue(result.data['images']['Corrected name.img']['favorite'])
+        self.assertEqual(result.data['images']['Corrected name.img']['checksums'], checksum)
+        self.assertEqual(result.data['groups'][group['id']]['members'][0]['path'], 'Corrected name.img')
+        self.assertEqual(result.data['images']['data.img']['catalog_documents'], ['Corrected name.img'])
+        self.assertEqual(entry_path(self.collection, result.data['boot_disks'][entry['id']]), target)
+        self.assertEqual(manifest.read_text(), f'{checksum}  Corrected name.img\n')
+        self.assertEqual([row[1] for row in verify(self.collection.media_root)], ['MATCH'])
+        self.assertEqual(self.store.open().data, result.data)
+
+    def test_physical_rename_rejects_collisions_and_invalid_names(self):
+        from group_ui import rename_archive_image
+        original = self.boot.read_bytes()
+        other = self.data.read_bytes()
+        for name in ('data.img', 'DATA.img', '../escape.img', 'elsewhere/boot.img',
+                     'bad.imd', 'boot.img', 'CON.img'):
+            with self.subTest(name=name), self.assertRaises((OSError, ValueError)):
+                rename_archive_image(self.collection, self.store, 'boot.img', name, 0)
+        self.assertEqual(self.boot.read_bytes(), original)
+        self.assertEqual(self.data.read_bytes(), other)
+        self.assertEqual(self.store.open().data['revision'], 0)
+
+    def test_physical_rename_without_metadata_and_stale_revision(self):
+        from group_ui import rename_archive_image
+        self.store.commit(0, lambda data: data.update(name='Updated collection'))
+        with self.assertRaises(ValueError):
+            rename_archive_image(self.collection, self.store, 'boot.img', 'new.img', 0)
+        self.assertTrue(self.boot.exists())
+        self.assertFalse(self.boot.with_name('new.img').exists())
+        original = self.boot.read_bytes()
+        result = rename_archive_image(self.collection, self.store, 'boot.img', 'new.img', 1)
+        self.assertEqual(result.data['revision'], 2)
+        self.assertEqual(self.boot.with_name('new.img').read_bytes(), original)
+        self.assertFalse(self.boot.exists())
+
+    def test_physical_rename_keeps_original_if_publication_fails(self):
+        from group_ui import rename_archive_image
+        from unittest.mock import patch
+        original = self.boot.read_bytes()
+        with patch('catalog_store._publish', side_effect=OSError('publication failed')):
+            with self.assertRaisesRegex(ValueError, 'original was retained'):
+                rename_archive_image(self.collection, self.store, 'boot.img', 'new.img', 0)
+        self.assertEqual(self.boot.read_bytes(), original)
+        self.assertEqual(self.boot.with_name('new.img').read_bytes(), original)
+
