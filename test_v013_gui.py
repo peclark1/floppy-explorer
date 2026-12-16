@@ -252,7 +252,7 @@ class BrowserGUITests(unittest.TestCase):
         self.win.update()
         app._pane_ready = False
         app._saved_pane = 380
-        app.state['browser_dimensions']['pane'] = 380
+        app.state.setdefault('browser_dimensions', {})['pane'] = 380
         app.panes.sashpos(0, 0)
         app.save_state()
         self.assertEqual(json.loads(app.preference_file.read_text())['browser_dimensions']['pane'], 380)

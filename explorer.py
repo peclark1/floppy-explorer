@@ -83,6 +83,8 @@ class App(CollectionBrowser):
         q=ttk.Frame(left); q.pack(fill='x',pady=6); ttk.Entry(q,textvariable=self.search).pack(side='left',fill='x',expand=True); combo=ttk.Combobox(q,textvariable=self.filter,values=('All disks','Favorites','Recent'),state='readonly',width=11); combo.pack(side='left',padx=(5,0)); combo.bind('<<ComboboxSelected>>',lambda e:self.populate()); self.search.trace_add('write',lambda *_:self.populate())
         self.disks=self.tree(left,('size',),('Size',),('Disk / image',),horizontal=True)
         sizes=self.state.get('browser_dimensions',{})
+        if not isinstance(sizes, dict):
+            sizes = {}
         self._saved_pane = sizes.get('pane')
         self._pane_ready = False
         self.disks.column('#0',width=sizes.get('name',410),stretch=False)
@@ -96,6 +98,7 @@ class App(CollectionBrowser):
         self.disks.bind('<ButtonRelease-1>',lambda event:self.win.after_idle(self.save_state),add='+')
         self.panes.bind('<ButtonRelease-1>',lambda event:self.win.after_idle(self.finish_pane_resize),add='+')
         self.panes.bind('<Configure>',lambda event:self.win.after_idle(self.restore_pane),add='+')
+        self.panes.bind('<Map>',lambda event:self.win.after_idle(self.restore_pane),add='+')
         self.win.after_idle(self.restore_pane)
         self.disks.bind('<Motion>',self.disk_tooltip)
         self.disks.bind('<Leave>',self.dismiss_disk_tooltip)
@@ -154,9 +157,9 @@ class App(CollectionBrowser):
         self.populate()
 
     def restore_pane(self):
-        # Tk can report a zero-width sash during initial widget layout.
+        # Wait for a mapped layout before consuming the saved sash position.
         width = self.panes.winfo_width()
-        if width < 600:
+        if not self.panes.winfo_ismapped() or width < 600:
             return
         low, high = 260, width - 320
         current = self.panes.sashpos(0)

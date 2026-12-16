@@ -110,7 +110,6 @@ class ExternalSession:
             if self.floppy_config:
                 failed = self.process is not None and self.process.returncode != 0
                 early = failed and time.monotonic() - self.started < 3
-                self.floppy_config.finish(self.process is not None and not early,
-                                          interrupted=failed and not early)
+                self.floppy_config.finish(self.process is not None and not early)
         finally:
             self.temp.cleanup()

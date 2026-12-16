@@ -88,7 +88,7 @@ def validate_drive_geometry(image, selected, slot):
                          'and configure the corresponding VM hardware/BIOS settings.')
 
 
-def rewrite(text, updates=None, mounted=None):
+def rewrite(text, updates=None, mounted=None, *, exact=False):
     """Strip all floppy media paths/history, optionally replace specified keys. Leave other sections alone."""
     updates=dict(updates or {}); section=''; out=[]; inserted=False
     def insert():
@@ -105,8 +105,9 @@ def rewrite(text, updates=None, mounted=None):
             key, value = m.groups()
             disk = key.casefold().split('_')[1]
             if mounted is None or (value and (str(value).replace('\\', '/').strip('"') in mounted
-                    or any(str(value).strip('"').endswith('/' + Path(path).name) for path in mounted)
-                    or (disk in mounted and ('image_history' in key.casefold() or key.casefold().endswith('_writeprot'))))):
+                    or (not exact and any(str(value).strip('"').endswith('/' + Path(path).name) for path in mounted))
+                    or (disk in mounted and (key.casefold().endswith('_writeprot')
+                        or (not exact and 'image_history' in key.casefold()))))):
                 continue
         if section==SECTION.casefold() and m and m[1].casefold() in updates: continue
         out.append(line)
@@ -148,6 +149,51 @@ def active_native_vm(vm):
     return False
 
 
+def recover_stale_floppies(cfg, backup):
+    """Release an interrupted Linux mount when its private working folder is gone."""
+    if not Path('/proc/self/cmdline').is_file() or cfg.is_symlink() or backup.is_symlink():
+        return False
+    import fcntl
+
+    temp_root = Path(tempfile.gettempdir()).resolve()
+    try:
+        with backup.open('rb') as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if not os.path.samestat(os.fstat(handle.fileno()), backup.stat()):
+                return False
+            original = fields(handle.read().decode('utf-8-sig'))
+            if not original:
+                return False
+            current = read_cfg(cfg)
+            mounts = set()
+            folders = set()
+            for key, value in fields(current).items():
+                if key[0] != SECTION.casefold() or not MEDIA.fullmatch(key[1]):
+                    continue
+                path = Path(value.strip('"'))
+                if (not path.is_absolute() or path.parent.parent not in {temp_root, Path('/tmp')}
+                        or not re.fullmatch(r'floppy-explorer-[a-z0-9_]+', path.parent.name)
+                        or not re.fullmatch(r'disk-[1-4]\.[a-z0-9]+', path.name)
+                        or value == original.get(key)):
+                    continue
+                try:
+                    path.parent.lstat()
+                except FileNotFoundError:
+                    folders.add(path.parent)
+                    mounts.add(path.as_posix())
+                    if key[1].endswith('_fn'):
+                        mounts.add(key[1].split('_')[1])
+                else:
+                    return False
+            if len(folders) != 1 or active_native_vm(cfg.parent) or read_cfg(cfg) != current:
+                return False
+            atomic_write(cfg, rewrite(current, mounted=mounts, exact=True).encode('utf-8'))
+            backup.unlink()
+            return True
+    except (OSError, UnicodeError):
+        return False
+
+
 class FloppyConfig:
     """Write prepared floppy mounts under an exclusive VM backup lock."""
     def __init__(self, vm, copies, selections, check_bpb=False, *, slots=None, strict=False, allow_empty=False):
@@ -168,7 +214,12 @@ class FloppyConfig:
         try:
             handle = self.backup.open('xb')
         except FileExistsError:
-            raise ValueError(f'VM is already in use or an earlier session was interrupted. Close 86Box and inspect {self.backup} before removing the backup.') from None
+            try:
+                if not recover_stale_floppies(self.cfg, self.backup):
+                    raise FileExistsError(self.backup)
+                handle = self.backup.open('xb')
+            except FileExistsError:
+                raise ValueError(f'The VM is already in use or Explorer could not verify that the backup is stale. Close 86Box and inspect {self.backup}.') from None
         try:
             with handle:
                 raw = self.cfg.read_bytes() if self.had_config else b''
@@ -204,13 +255,12 @@ class FloppyConfig:
             self.backup.unlink()
             raise
 
-    def finish(self, launched, interrupted=False):
+    def finish(self, launched):
         if not self.active:
             return
         if not launched and self.had_config:
             atomic_write(self.cfg, self.backup.read_bytes())
         elif launched and self.cfg.exists():
             atomic_write(self.cfg, rewrite(read_cfg(self.cfg), mounted=self.mounted).encode('utf-8'))
-        if not interrupted:
-            self.backup.unlink()
+        self.backup.unlink()
         self.active=False
