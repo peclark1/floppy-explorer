@@ -7,12 +7,13 @@ from collections import Counter
 from catalog import scan,verify,write_new,report_bytes
 from collection_ui import migration_dialog, recover_catalog
 from group_ui import edit_group, delete_group
-from groups import group_title
+from groups import natural_key, group_title
+from dialog_layout import dialog_layout
 from migration import portable_document
 from health_ui import show_text
 
 def catalog_dialog(app):
-    app.save_note(); root=app.root; w=tk.Toplevel(app.win); w.title('Archive management'); w.transient(app.win); w.grab_set(); w.geometry('1100x720'); frame=ttk.Frame(w,padding=10); frame.pack(fill='both',expand=True)
+    app.save_note(); root=app.root; w=tk.Toplevel(app.win); w.title('Archive management'); w.transient(app.win); w.grab_set(); frame, bottom=dialog_layout(w)
     status=tk.StringVar(value=str(root)); ttk.Label(frame,textvariable=status,wraplength=1000).pack(anchor='w'); tabs=ttk.Notebook(frame); tabs.pack(fill='both',expand=True,pady=6)
     inv=ttk.Frame(tabs,padding=8); integrity=ttk.Frame(tabs,padding=8); packages=ttk.Frame(tabs,padding=8); docs=ttk.Frame(tabs,padding=8)
     for p,t in ((inv,'Capture inventory'),(integrity,'Integrity'),(packages,'Disk groups'),(docs,'Documentation')): tabs.add(p,text=t)
@@ -44,7 +45,7 @@ def catalog_dialog(app):
     def refresh_packages():
         current_selection = pt.selection()
         pt.delete(*pt.get_children())
-        for key, group in sorted(app.catalog_data['groups'].items(), key=lambda item:item[1]['name'].casefold()):
+        for key, group in sorted(app.catalog_data['groups'].items(), key=lambda item:natural_key(item[1]['name'])):
             pt.insert('', 'end', iid=key, text=group_title(group),
                       values=tuple(group.get(field,'') for field in ('type','publisher','platform')))
         if current_selection and pt.exists(current_selection[0]):
@@ -61,7 +62,7 @@ def catalog_dialog(app):
             delete_group(app, key, w)
 
     bar=ttk.Frame(packages); bar.pack(fill='x',pady=5)
-    app.btn(bar,'New group…',lambda:edit_group(app,w) if app.metadata_writable() else None)
+    app.btn(bar,'New group…',lambda:edit_group(app,w))
     app.btn(bar,'View / edit group…',edit_selected)
     app.btn(bar,'Delete group…',delete_selected)
     pt.bind('<Double-1>',lambda e:edit_selected())
@@ -166,8 +167,11 @@ def catalog_dialog(app):
                     status.set(('Partial verification • ' if cancel.is_set() else '')+(' • '.join(f'{v} {k}' for k,v in counts.items()) or 'No recorded checksums found'))
         except queue.Empty: pass
         w.after(100,drain)
-    bottom=ttk.Frame(frame); bottom.pack(fill='x'); app.btn(bottom,'Refresh inventory',lambda:start('scan')); app.btn(bottom,'Stop',cancel.set); app.btn(bottom,'Export metadata…',export_meta); app.btn(bottom,'Import metadata…',lambda:migration_dialog(app,parent=w))
-    app.btn(bottom,'Migrate v0.12…',lambda:migration_dialog(app,legacy=True,parent=w))
-    app.btn(bottom,'Recover catalog…',lambda:recover_catalog(app,w))
+    for index, (label, command) in enumerate((
+            ('Refresh inventory', lambda:start('scan')), ('Stop', cancel.set),
+            ('Export metadata…', export_meta), ('Import metadata…', lambda:migration_dialog(app,parent=w)),
+            ('Migrate v0.12…', lambda:migration_dialog(app,legacy=True,parent=w)),
+            ('Recover catalog…', lambda:recover_catalog(app,w)))):
+        ttk.Button(bottom,text=label,command=command).grid(row=index//4,column=index%4,sticky='ew',padx=2,pady=2)
     def close(): cancel.set(); app.win.unbind('<<CatalogChanged>>',binding); w.destroy()
-    app.btn(bottom,'Close',close); w.protocol('WM_DELETE_WINDOW',close); start('scan'); w.after(100,drain); return w
+    ttk.Button(bottom,text='Close',command=close).grid(row=1,column=3,sticky='ew',padx=2,pady=2); w.protocol('WM_DELETE_WINDOW',close); start('scan'); w.after(100,drain); return w

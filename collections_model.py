@@ -36,6 +36,7 @@ class Collection:
     catalog_location: Path
     mode: str = 'local'
     schema: int = SCHEMA
+    boot_directory: Path | None = None
 
     def __post_init__(self):
         uuid_string(self.id)
@@ -43,12 +44,15 @@ class Collection:
             raise ValueError('Invalid collection name, mode or schema')
         for field in ('media_root', 'catalog_location'):
             object.__setattr__(self, field, lexical_absolute(getattr(self, field)))
+        if self.boot_directory is not None:
+            object.__setattr__(self, 'boot_directory', lexical_absolute(self.boot_directory))
         if self.catalog_location.is_relative_to(self.media_root):
             raise ValueError('Select a catalog directory outside the media root')
 
     def config(self):
         return dict(id=self.id, name=self.name, media_root=str(self.media_root),
-                    catalog_location=str(self.catalog_location), mode=self.mode, schema=self.schema)
+                    catalog_location=str(self.catalog_location), mode=self.mode, schema=self.schema,
+                    boot_directory=str(self.boot_directory) if self.boot_directory is not None else None)
 
     def path(self, name):
         candidate = self.media_root.joinpath(*relative_name(name).split('/'))

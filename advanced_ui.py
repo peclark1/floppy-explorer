@@ -8,6 +8,7 @@ from recovery import Geometry, Media, Recovery
 from dos_backup import BackupSet
 from historical import open_fs
 from health_ui import show_text
+from dialog_layout import dialog_layout
 
 def safe_output(app,path,sources=()):
     p=Path(path).expanduser().resolve()
@@ -205,7 +206,7 @@ def advanced(app,index_path):
     w.protocol('WM_DELETE_WINDOW',close)
 
 def recovery_dialog(app):
-    w=tk.Toplevel(app.win); w.title('IMD recovery / compare captures'); w.geometry('1050x650'); f=ttk.Frame(w,padding=12); f.pack(fill='both',expand=True); files=[]; result=[None]; status=tk.StringVar(value='Select normalized logical IMD capture(s) of the SAME disk. Confirm expected geometry, not merely observed tracks.')
+    w=tk.Toplevel(app.win); w.title('IMD recovery / compare captures'); f, footer=dialog_layout(w); files=[]; result=[None]; status=tk.StringVar(value='Select normalized logical IMD capture(s) of the SAME disk. Confirm expected geometry, not merely observed tracks.')
     bar=ttk.Frame(f); bar.pack(fill='x'); paths=tk.StringVar(value='No IMDs selected'); ttk.Label(f,textvariable=paths,wraplength=1000).pack(anchor='w')
     def select():
         p=filedialog.askopenfilenames(parent=w,initialdir=app.current.parent if app.current else app.root,filetypes=[('ImageDisk','*.imd *.IMD')]);
@@ -215,7 +216,7 @@ def recovery_dialog(app):
     for label,v in zip(('Cylinders','Heads','Sectors/track','Bytes/sector','First sector ID'),vals): ttk.Label(g,text=label).pack(side='left'); ttk.Entry(g,textvariable=v,width=5).pack(side='left',padx=(2,8))
     kind=tk.StringVar(value='FAT12'); ttk.Combobox(g,textvariable=kind,values=('FAT12','TAR'),state='readonly',width=8).pack(side='left'); ttk.Label(f,textvariable=status,wraplength=1000).pack(anchor='w',pady=6)
     tree=app.tree(f,('size','status','note'),('Bytes','Data status','Notes'),('Recovered path',)); tree.column('#0',width=280); tree.column('size',width=80); tree.column('status',width=170); tree.column('note',width=390); tree.configure(selectmode='extended')
-    records={}; bar=ttk.Frame(f); bar.pack(fill='x',pady=6)
+    records={}; bar=footer
     def analyze():
         result[0]=None; records.clear(); tree.delete(*tree.get_children())
         try:
@@ -242,8 +243,8 @@ def recovery_dialog(app):
     app.btn(bar,'Analyze',analyze); app.btn(bar,'Extract selected intact',lambda:extract(True)); app.btn(bar,'Extract all intact',extract); app.btn(bar,'View report',lambda:show_text(w,'Recovery report',json.dumps({k:v for k,v in result[0].report().items() if k!='sector_provenance'},indent=2)) if result[0] else None); app.btn(bar,'Save JSON report',lambda:save_report(app,w,result[0].report(),files) if result[0] else None)
 
 def backup_dialog(app):
-    w=tk.Toplevel(app.win); w.title('DOS BACKUP restoration (2.x–3.2x)'); w.geometry('900x540'); f=ttk.Frame(w,padding=12); f.pack(fill='both',expand=True); state=[None]; sources=[]; status=tk.StringVar(value='Select IMG files from ONE backup set. Internal volume numbers, dates and file-part headers are used; never filenames alone.'); ttk.Label(f,textvariable=status,wraplength=850).pack(anchor='w',pady=8)
-    tree=app.tree(f,('size','status'),('Available bytes','Status'),('Original DOS path',)); tree.column('#0',width=390); bar=ttk.Frame(f); bar.pack(fill='x',pady=6)
+    w=tk.Toplevel(app.win); w.title('DOS BACKUP restoration (2.x–3.2x)'); f, footer=dialog_layout(w); state=[None]; sources=[]; status=tk.StringVar(value='Select IMG files from ONE backup set. Internal volume numbers, dates and file-part headers are used; never filenames alone.'); ttk.Label(f,textvariable=status,wraplength=850).pack(anchor='w',pady=8)
+    tree=app.tree(f,('size','status'),('Available bytes','Status'),('Original DOS path',)); tree.column('#0',width=390); bar=footer
     def choose():
         p=filedialog.askopenfilenames(parent=w,initialdir=app.current.parent if app.current else app.root,filetypes=[('Disk images','*.img *.ima *.IMG *.IMA')]);
         if not p: return

@@ -6,7 +6,8 @@ import re
 import shutil
 import subprocess
 import tempfile
-from box86 import FloppyConfig, vm_directory
+import time
+from box86 import FloppyConfig, active_native_vm, vm_directory
 
 KINDS=('MAME','86Box','SIMH','Custom')
 DEFAULTS={'MAME':['ibm5170','-flop1','{disk1}'], '86Box':['-P','{session}'], 'SIMH':['{script}'], 'Custom':['{disk1}']}
@@ -66,9 +67,18 @@ class ExternalSession:
             self.argv=[self.command]+[substitute(x,values) for x in profile['args']]
             if self.kind=='86Box':
                 self.argv=[self.command,'-P',str(self.vm_root)]
-                if profile.get('auto_mount'):
-                    if self.vm_root==self.root: raise ValueError('Choose an existing configured 86Box VM')
-                    self.floppy_config=FloppyConfig(self.vm_root,self.copies,profile.get('drive_types',['Auto','Auto']),profile.get('check_bpb',False))
+                if profile.get('global_config'):
+                    self.argv.extend(('-O', str(Path(profile['global_config']).expanduser().resolve())))
+                if profile.get('no_exit_confirmation'):
+                    self.argv.append('-N')
+                if profile.get('auto_mount') and self.vm_root == self.root:
+                    raise ValueError('Choose an existing configured 86Box VM')
+                if self.vm_root != self.root:
+                    mounted = self.copies if profile.get('auto_mount') else []
+                    self.floppy_config = FloppyConfig(
+                        self.vm_root, mounted, profile.get('drive_types', ['Auto', 'Auto']),
+                        profile.get('check_bpb', False), slots=profile.get('drive_slots'),
+                        strict=profile.get('strict_drives', False), allow_empty=not profile.get('auto_mount'))
             if self.kind=='MAME' and profile.get('workspace'):
                 work=Path(profile['workspace']).expanduser().resolve()
                 if archive_root is not None:
@@ -88,8 +98,18 @@ class ExternalSession:
             self.temp.cleanup(); raise
     def launch(self):
         kwargs={'creationflags':subprocess.CREATE_NEW_CONSOLE} if self.kind=='SIMH' and os.name=='nt' else {}
-        self.process=subprocess.Popen(self.argv,cwd=self.root,**kwargs)
+        if self.floppy_config and active_native_vm(self.vm_root):
+            raise ValueError('The selected VM started elsewhere before Explorer could launch it.')
+        self.started = time.monotonic()
+        self.process = subprocess.Popen(self.argv,cwd=self.root,**kwargs)
+
     def cleanup(self):
+        if self.process is not None and self.process.poll() is None:
+            raise ValueError('Close the emulator before removing the working disks.')
         try:
-            if self.floppy_config: self.floppy_config.finish(self.process is not None)
-        finally: self.temp.cleanup()
+            if self.floppy_config:
+                failed = self.process is not None and self.process.returncode != 0
+                early = failed and time.monotonic() - self.started < 3
+                self.floppy_config.finish(self.process is not None and not early)
+        finally:
+            self.temp.cleanup()

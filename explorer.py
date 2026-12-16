@@ -16,6 +16,8 @@ from machine_ui import machine_dialog
 from collection_browser import CollectionBrowser, inventory
 from collections_model import Collection, lexical_absolute
 from appearance import Appearance, MODES, configure_treeview_rows
+from dialog_layout import dialog_layout
+from file_export import export_selection, open_drag_window, stage_drag
 
 from platform_support import locations, open_host_path
 HOME=Path.home()
@@ -65,7 +67,7 @@ class App(CollectionBrowser):
         self.active_disk = tk.StringVar()
         self.view = tk.StringVar(value=self.state.get('browser_view', 'Folders'))
         self.search=tk.StringVar(); self.filter=tk.StringVar(value='All disks'); self.status=tk.StringVar(value='Ready'); self.path_text=tk.StringVar(value=str(self.root)); self.details=tk.StringVar(); self.fav_text=tk.StringVar(value='☆ Favorite'); self.save_changes=tk.BooleanVar(value=False)
-        win.title('Floppy Archive Explorer 0.13'); win.geometry(self.state.get('geometry','1180x760')); win.minsize(850,560); win.protocol('WM_DELETE_WINDOW',self.close)
+        win.title('Floppy Archive Explorer 0.13.1'); win.geometry(self.state.get('geometry','1180x760')); win.minsize(850,560); win.protocol('WM_DELETE_WINDOW',self.close)
         self.appearance = Appearance(win, self.state.get('appearance', 'System'))
         top=ttk.Frame(win,padding=(14,10)); top.pack(fill='x'); ttk.Label(top,text='Floppy Archive Explorer',style='Title.TLabel').pack(side='left'); ttk.Button(top,text='Emulator settings…',command=self.emulator_settings).pack(side='right',padx=(10,0)); self.theme_choice = tk.StringVar(win, value=self.appearance.mode)
         theme=ttk.Combobox(top,textvariable=self.theme_choice,values=MODES,state='readonly',width=8)
@@ -73,26 +75,52 @@ class App(CollectionBrowser):
         ttk.Label(top,text='Appearance').pack(side='right')
         theme.bind('<<ComboboxSelected>>',lambda _:self.change_appearance())
         bar=ttk.Frame(win,padding=(14,0,14,10)); bar.pack(fill='x'); ttk.Label(bar,text='Archive:').pack(side='left'); ttk.Entry(bar,textvariable=self.path_text,state='readonly').pack(side='left',fill='x',expand=True,padx=6); self.btn(bar,'Collections…',self.choose_root); self.btn(bar,'Open IMG…',self.open_image); self.btn(bar,'Refresh',self.refresh_all); self.btn(bar,'Find files…',self.find_files); self.btn(bar,'Archive management…',lambda:catalog_dialog(self))
-        panes=ttk.Panedwindow(win,orient='horizontal'); panes.pack(fill='both',expand=True,padx=14)
-        left=ttk.Frame(panes,padding=(0,0,8,0)); right=ttk.Frame(panes,padding=(8,0,0,0)); panes.add(left,weight=1); panes.add(right,weight=2)
+        panes=ttk.Panedwindow(win,orient='horizontal'); self.panes=panes; panes.pack(fill='both',expand=True,padx=14)
+        left=ttk.Frame(panes,padding=(0,0,8,0)); right=ttk.Frame(panes,padding=(8,0,0,0)); panes.add(left,weight=2); panes.add(right,weight=3)
         viewbar=ttk.Frame(left); viewbar.pack(fill='x')
         ttk.Label(viewbar,text='Disk browser',style='Sub.TLabel').pack(side='left')
         view_selector=ttk.Combobox(viewbar,textvariable=self.view,values=('Folders','Groups','All disks'),state='readonly',width=11)
         view_selector.pack(side='right'); view_selector.bind('<<ComboboxSelected>>',lambda _:self.change_view())
         q=ttk.Frame(left); q.pack(fill='x',pady=6); ttk.Entry(q,textvariable=self.search).pack(side='left',fill='x',expand=True); combo=ttk.Combobox(q,textvariable=self.filter,values=('All disks','Favorites','Recent'),state='readonly',width=11); combo.pack(side='left',padx=(5,0)); combo.bind('<<ComboboxSelected>>',lambda e:self.populate()); self.search.trace_add('write',lambda *_:self.populate())
-        self.disks=self.tree(left,('size',),('Size',),('Disk / image',)); self.disks.column('#0',width=280); self.disks.column('size',width=80,anchor='e'); self.disks.configure(selectmode='extended')
+        self.disks=self.tree(left,('size',),('Size',),('Disk / image',),horizontal=True)
+        sizes=self.state.get('browser_dimensions',{})
+        if not isinstance(sizes, dict):
+            sizes = {}
+        self._saved_pane = sizes.get('pane')
+        self._pane_ready = False
+        self.disks.column('#0',width=sizes.get('name',410),stretch=False)
+        self.disks.column('size',width=sizes.get('size',80),anchor='e',stretch=False)
+        self.disks.configure(selectmode='extended')
         self.disks.bind('<<TreeviewSelect>>',self.select_disk)
-        self.disks.bind('<Double-1>',lambda e:self.launch_dialog() if self.disks.identify_row(e.y) in self.archive_ids and len(self.selected_disks()) == 1 else None)
+        self.disks.bind('<Double-1>',self.double_click_disk)
         self.disks.bind('<Button-3>',self.browser_menu); self.disks.bind('<Shift-F10>',self.browser_menu)
+        self.disks.bind('<<TreeviewOpen>>',self.disk_expansion_event)
+        self.disks.bind('<<TreeviewClose>>',self.disk_expansion_event)
+        self.disks.bind('<ButtonRelease-1>',lambda event:self.win.after_idle(self.save_state),add='+')
+        self.panes.bind('<ButtonRelease-1>',lambda event:self.win.after_idle(self.finish_pane_resize),add='+')
+        self.panes.bind('<Configure>',lambda event:self.win.after_idle(self.restore_pane),add='+')
+        self.panes.bind('<Map>',lambda event:self.win.after_idle(self.restore_pane),add='+')
+        self.win.after_idle(self.restore_pane)
+        self.disks.bind('<Motion>',self.disk_tooltip)
+        self.disks.bind('<Leave>',self.dismiss_disk_tooltip)
         ttk.Label(left,textvariable=self.active_disk,wraplength=350).pack(anchor='w')
         a=ttk.Frame(left); a.pack(fill='x',pady=6); self.favorite_button=ttk.Button(a,textvariable=self.fav_text,command=self.favorite); self.favorite_button.pack(side='left'); self.btn(a,'Open folder',self.open_folder); self.btn(a,'Collection stats…',lambda:collection(self))
         extras=ttk.Frame(left); extras.pack(fill='x',pady=(0,6)); self.btn(extras,'Content search…',lambda:advanced(self,INDEX.with_name('content-index-v1.sqlite3'))); self.btn(extras,'IMD recovery…',lambda:recovery_dialog(self)); self.btn(extras,'DOS BACKUP…',lambda:backup_dialog(self))
         ttk.Label(right,textvariable=self.details,wraplength=650,justify='left').pack(anchor='w',fill='x',pady=(0,8))
         actions=ttk.Frame(right); actions.pack(fill='x',pady=(0,7)); self.btn(actions,'Launch DOSBox…',self.launch_dialog); self.btn(actions,'Quick launch',self.quick); self.btn(actions,'SHA-256',self.checksum); self.btn(actions,'C: workspace',lambda:self.open_path(WORK,create=True))
-        emulators=ttk.Frame(right); emulators.pack(fill='x',pady=(0,7)); self.btn(emulators,'86Box…',lambda:box86_dialog(self)); self.btn(emulators,'86Box quick',lambda:box86_dialog(self,quick=True)); self.btn(emulators,'Other emulator…',lambda:external_dialog(self)); self.btn(emulators,'Machine profiles…',lambda:machine_dialog(self))
+        emulators=ttk.Frame(right); emulators.pack(fill='x',pady=(0,7)); self.btn(emulators,'86Box…',lambda:box86_dialog(self)); self.btn(emulators,'86Box quick',lambda:box86_dialog(self,quick=True)); self.btn(emulators,'Other emulator…',lambda:external_dialog(self)); self.btn(emulators,'Machine profiles…',lambda:machine_dialog(self)); self.btn(emulators,'Boot disks…',self.open_boot_library)
         tabs=ttk.Notebook(right); self.tabs=tabs; tabs.pack(fill='both',expand=True); contents=ttk.Frame(tabs,padding=8); notes=ttk.Frame(tabs,padding=8); tabs.add(contents,text='Disk contents'); self.contents_tab=contents; tabs.add(notes,text='Archive notes'); health=ttk.Frame(tabs,padding=8); tabs.add(health,text='Capture health'); self.health_tab=health; self.health=HealthPanel(self,health); self.health_dirty=True; tabs.bind('<<NotebookTabChanged>>',self.health_selected)
         profilebar=ttk.Frame(contents); profilebar.pack(fill='x',pady=(0,6)); ttk.Label(profilebar,text='Filesystem profile:').pack(side='left'); self.profile=tk.StringVar(value='Auto'); self.profile_combo=ttk.Combobox(profilebar,textvariable=self.profile,values=self.profile_names,state='readonly',width=39); self.profile_combo.pack(side='left',fill='x',expand=True,padx=5); self.profile_combo.bind('<<ComboboxSelected>>',self.change_profile); self.btn(profilebar,'Custom…',self.custom_profiles); self.preview_status=tk.StringVar(value='Select a disk to browse'); ttk.Label(contents,textvariable=self.preview_status,wraplength=640).pack(anchor='w',pady=(0,6)); self.files=self.tree(contents,('size','type'),('Bytes','Type'),('Filename',)); self.files.column('#0',width=290); self.files.column('size',width=100,anchor='e'); self.files.column('type',width=80); self.files.bind('<Double-1>',lambda e:self.preview())
-        f=ttk.Frame(contents); f.pack(fill='x',pady=(6,0)); self.btn(f,'View text',lambda:self.preview('text')); self.btn(f,'View hex',lambda:self.preview('hex')); self.btn(f,'Extract selected',lambda:self.extract(False)); self.btn(f,'Extract all',lambda:self.extract(True))
+        self.files.configure(selectmode='extended')
+        preview_actions = ttk.Frame(contents)
+        preview_actions.pack(fill='x', pady=(6, 0))
+        self.btn(preview_actions, 'View text', lambda: self.preview('text'))
+        self.btn(preview_actions, 'View hex', lambda: self.preview('hex'))
+        export_actions = ttk.Frame(contents)
+        export_actions.pack(fill='x', pady=(4, 0))
+        self.btn(export_actions, 'Extract selected', lambda: self.extract(False))
+        self.btn(export_actions, 'Extract all', lambda: self.extract(True))
+        self.btn(export_actions, 'Drag selected…', self.drag_selected)
         ttk.Label(notes,text='Notes are stored separately from the archive.').pack(anchor='w'); self.notes=tk.Text(notes,wrap='word',undo=True,height=10); self.notes.pack(fill='both',expand=True,pady=6); self.notes.bind('<<Modified>>',self.note_changed); self.note_button=ttk.Button(notes,text='Save notes',command=self.save_note); self.note_button.pack(anchor='e')
         foot=ttk.Frame(win,padding=(14,8)); foot.pack(fill='x')
         connection_line=ttk.Frame(foot); connection_line.pack(fill='x')
@@ -138,6 +166,61 @@ class App(CollectionBrowser):
         self.save_state()
         self.populate()
 
+    def restore_pane(self):
+        # Wait for a mapped layout before consuming the saved sash position.
+        width = self.panes.winfo_width()
+        if not self.panes.winfo_ismapped() or width < 600:
+            return
+        low, high = 260, width - 320
+        current = self.panes.sashpos(0)
+        if not self._pane_ready:
+            location = self._saved_pane
+            if type(location) is not int or location < low or location > high:
+                location = round(width * .40)
+            self._pane_ready = True
+        else:
+            location = current
+        location = max(low, min(location, high))
+        if current != location:
+            self.panes.sashpos(0, location)
+
+    def finish_pane_resize(self):
+        self.restore_pane()
+        self.save_state()
+
+    def disk_expansion_event(self, event=None):
+        def remember():
+            self.remember_tree()
+            self.save_state()
+        self.win.after_idle(remember)
+
+    def disk_tooltip(self, event):
+        row = self.disks.identify_row(event.y)
+        if row == getattr(self, '_tip_row', None):
+            return
+        self.dismiss_disk_tooltip()
+        text = getattr(self, 'browser_labels', {}).get(row)
+        if not text:
+            return
+        self._tip_row = row
+        def show():
+            self._tip_timer = None
+            if self.disks.exists(row):
+                self._tip = tk.Toplevel(self.win)
+                self._tip.overrideredirect(True)
+                self._tip.geometry(f'+{event.x_root + 12}+{event.y_root + 20}')
+                ttk.Label(self._tip, text=text, padding=7, wraplength=650, relief='solid').pack()
+        self._tip_timer = self.win.after(550, show)
+
+    def dismiss_disk_tooltip(self, event=None):
+        self._tip_row = None
+        if getattr(self, '_tip_timer', None):
+            self.win.after_cancel(self._tip_timer)
+            self._tip_timer = None
+        if getattr(self, '_tip', None):
+            self._tip.destroy()
+            self._tip = None
+
     def browser_menu(self, event):
         from group_ui import browser_menu
         return browser_menu(self, event)
@@ -146,13 +229,21 @@ class App(CollectionBrowser):
     def digest_file(p): return digest(p)
     def btn(self,parent,text,cmd):
         b=ttk.Button(parent,text=text,command=cmd); b.pack(side='left',padx=(0,5)); return b
-    def tree(self,parent,columns,headers,first):
+    def tree(self,parent,columns,headers,first,horizontal=False):
         frame=ttk.Frame(parent); frame.pack(fill='both',expand=True); tree=ttk.Treeview(frame,columns=columns,selectmode='browse'); tree.heading('#0',text=first[0]);
         for c,h in zip(columns,headers): tree.heading(c,text=h)
+        if horizontal:
+            across=ttk.Scrollbar(frame,orient='horizontal',command=tree.xview)
+            across.pack(side='bottom',fill='x')
+            tree.configure(xscrollcommand=across.set)
         scroll=ttk.Scrollbar(frame,orient='vertical',command=tree.yview); tree.configure(yscrollcommand=scroll.set); scroll.pack(side='right',fill='y'); tree.pack(side='left',fill='both',expand=True); return tree
     def save_state(self):
         self.state['root'] = str(self.root)
         self.state['geometry'] = self.win.geometry()
+        if getattr(self, '_pane_ready', False) and self.panes.winfo_width() >= 600:
+            self.restore_pane()
+            self.state['browser_dimensions'] = dict(name=self.disks.column('#0','width'),
+                size=self.disks.column('size','width'),pane=self.panes.sashpos(0))
         if self.current:
             self.state['last_image'] = str(self.current)
         temp = self.preference_file.with_name('.preferences-' + uuid4().hex + '.tmp')
@@ -439,9 +530,31 @@ class App(CollectionBrowser):
         if not e or e.directory or not self.fs: return
         try: data=self.fs.read(e); sample=data[:65536]; mode=mode or ('hex' if b'\0' in sample else 'text'); content=sample.decode('cp437',errors='replace').replace('\r\n','\n').replace('\r','\n') if mode=='text' else '\n'.join(f'{i:06X}  '+ ' '.join(f'{v:02X}' for v in sample[i:i+16]).ljust(47)+'  '+''.join(chr(v) if 32<=v<127 else '.' for v in sample[i:i+16]) for i in range(0,len(sample),16)); w=tk.Toplevel(self.win); w.title(e.path+' — '+mode); w.geometry('850x580'); ttk.Label(w,text=f'{e.size:,} bytes'+(' — preview limited to first 64 KiB' if len(data)>len(sample) else '')).pack(anchor='w'); t=tk.Text(w,wrap='none',font='TkFixedFont'); sy=ttk.Scrollbar(w,command=t.yview); sx=ttk.Scrollbar(w,orient='horizontal',command=t.xview); t.configure(yscrollcommand=sy.set,xscrollcommand=sx.set); sx.pack(side='bottom',fill='x'); sy.pack(side='right',fill='y'); t.pack(fill='both',expand=True); t.insert('1.0',content); t.configure(state='disabled')
         except (OSError,ValueError) as exc: self.error(exc)
+    def export_selection(self):
+        selected = [self.file_ids[row] for row in self.files.selection() if row in self.file_ids]
+        return export_selection(self.entries, selected)
+
+    def drag_selected(self):
+        if not self.fs:
+            return
+        roots, entries = self.export_selection()
+        if not roots:
+            return
+        batch = None
+        try:
+            batch, paths = stage_drag(self.fs, roots, entries, INDEX.parent / 'drag-exports', self.root)
+            open_drag_window(batch, paths)
+        except (OSError, ValueError) as error:
+            if batch is not None:
+                shutil.rmtree(batch, ignore_errors=True)
+            self.error(error)
+
     def extract(self,all_files):
         if not self.fs: return
-        e=self.selected_file(); entries=self.entries if all_files else ([x for x in self.entries if x.path==e.path or x.path.startswith(e.path+'/')] if e else [])
+        if all_files:
+            entries = self.entries
+        else:
+            _, entries = self.export_selection()
         if not entries: return
         parent=filedialog.askdirectory(parent=self.win,initialdir=HOME,title='Choose parent for new extraction folder')
         if not parent: return
@@ -480,7 +593,7 @@ class App(CollectionBrowser):
         self.background('checksum', lambda: digest(path), checked)
 
     def custom_profiles(self):
-        dlg=tk.Toplevel(self.win); dlg.title('Custom CP/M filesystem profiles'); dlg.transient(self.win); dlg.grab_set(); dlg.geometry('720x440'); frame=ttk.Frame(dlg,padding=14); frame.pack(fill='both',expand=True)
+        dlg=tk.Toplevel(self.win); dlg.title('Custom CP/M filesystem profiles'); dlg.transient(self.win); dlg.grab_set(); frame, footer=dialog_layout(dlg)
         ttk.Label(frame,text='JSON object of named CP/M profiles. Tracks are flattened surface tracks; boot is reserved tracks; skew is sector interleave. Only use documented geometry.',wraplength=680).pack(anchor='w')
         editor=tk.Text(frame,height=12); editor.pack(fill='both',expand=True,pady=8); editor.insert('1.0',json.dumps(self.catalog_data['custom_cpm_profiles'],indent=2))
         ttk.Label(frame,text='Example values: {"tracks": 77, "sectors": 26, "sector_size": 128, "boot": 2, "block": 1024, "entries": 64, "skew": 1}',wraplength=680).pack(anchor='w')
@@ -493,54 +606,189 @@ class App(CollectionBrowser):
                 self.apply_catalog(lambda data:data.update(custom_cpm_profiles=values),
                                    base=revision, done=lambda: dlg.destroy() if dlg.winfo_exists() else None)
             except ValueError as e: messagebox.showerror('Invalid profile',str(e),parent=dlg)
-        ttk.Button(frame,text='Save',command=save).pack(side='right'); ttk.Button(frame,text='Cancel',command=dlg.destroy).pack(side='right',padx=6)
+        ttk.Button(footer,text='Save',command=save).pack(side='right'); ttk.Button(footer,text='Cancel',command=dlg.destroy).pack(side='right',padx=6)
+    def open_boot_library(self):
+        from boot_ui import boot_library_dialog
+        return boot_library_dialog(self)
+
     def emulator_settings(self):
-        current=self.state.get('emulator')
-        detected=emulator(current)
-        dlg=tk.Toplevel(self.win); dlg.title('DOSBox emulator settings'); dlg.transient(self.win); dlg.grab_set()
-        frame=ttk.Frame(dlg,padding=16); frame.pack(fill='both',expand=True)
-        value=tk.StringVar(value=current or '')
-        ttk.Label(frame,text='DOSBox executable (blank = automatic detection)').pack(anchor='w')
-        row=ttk.Frame(frame); row.pack(fill='x',pady=8)
-        ttk.Entry(row,textvariable=value,width=65).pack(side='left',fill='x',expand=True)
+        from emulator_ui import launch_confirmation_enabled, save_launch_confirmation
+        current = self.state.get('emulator')
+        dlg = tk.Toplevel(self.win)
+        dlg.title('Emulator settings')
+        dlg.transient(self.win)
+        frame, footer = dialog_layout(dlg)
+        value = tk.StringVar(dlg, value=current or '')
+        confirm = tk.BooleanVar(dlg, value=launch_confirmation_enabled(self))
+        compact = tk.BooleanVar(dlg, value=self.state.get('compact_capture_folders', False))
+        quick_method = tk.StringVar(dlg, value=self.state.get('dosbox_quick_method', 'Mount without booting'))
+        ttk.Label(frame, text='DOSBox executable (blank = automatic detection)').pack(anchor='w')
+        row = ttk.Frame(frame)
+        row.pack(fill='x', pady=8)
+        ttk.Entry(row, textvariable=value, width=60).pack(side='left', fill='x', expand=True)
+
         def browse():
-            selected=filedialog.askopenfilename(parent=dlg,title='Choose DOSBox executable',filetypes=[('Executable','*.exe'),('All files','*')] if os.name=='nt' else [('All files','*')])
-            if selected: value.set(selected)
-        self.btn(row,'Browse…',browse)
-        ttk.Label(frame,text='Currently detected: '+(detected or 'Not found'),wraplength=580).pack(anchor='w')
-        ttk.Label(frame,text='Browsing and extracting disk images does not require DOSBox.',wraplength=580).pack(anchor='w',pady=8)
+            selected = filedialog.askopenfilename(parent=dlg, title='Choose DOSBox executable')
+            if selected:
+                value.set(selected)
+
+        self.btn(row, 'Browse…', browse)
+        ttk.Checkbutton(frame, text='Confirm before launching an 86Box virtual machine',
+                        variable=confirm).pack(anchor='w', pady=4)
+        ttk.Checkbutton(frame, text='Show single-image capture folders without a child row',
+                        variable=compact).pack(anchor='w', pady=4)
+        ttk.Label(frame, text='DOSBox Quick launch method').pack(anchor='w', pady=(8, 0))
+        ttk.Combobox(frame, textvariable=quick_method, state='readonly', width=32,
+                     values=('Mount without booting', 'Boot selected disk', 'Boot from library')).pack(anchor='w')
+        self.btn(frame, 'Boot Disk Library…', self.open_boot_library)
+
         def save():
-            path=value.get().strip()
-            if path and not emulator(path): messagebox.showerror('Invalid executable','Choose an existing DOSBox executable.',parent=dlg); return
-            if path: self.state['emulator']=str(Path(path).resolve())
-            else: self.state.pop('emulator',None)
-            self.save_state(); dlg.destroy()
-        ttk.Button(frame,text='Save',command=save).pack(side='right'); ttk.Button(frame,text='Cancel',command=dlg.destroy).pack(side='right',padx=6)
+            path = value.get().strip()
+            if path and not emulator(path):
+                messagebox.showerror('Invalid executable', 'Choose an existing DOSBox executable.', parent=dlg)
+                return
+            if path:
+                self.state['emulator'] = str(Path(path).resolve())
+            else:
+                self.state.pop('emulator', None)
+            try:
+                save_launch_confirmation(self, confirm.get())
+            except (OSError, ValueError) as error:
+                messagebox.showerror('Could not save 86Box preference', str(error), parent=dlg)
+                return
+            self.state['compact_capture_folders'] = compact.get()
+            self.state['dosbox_quick_method'] = quick_method.get()
+            self.save_state()
+            self.populate()
+            dlg.destroy()
+
+        ttk.Button(footer, text='Save', command=save).pack(side='right')
+        ttk.Button(footer, text='Cancel', command=dlg.destroy).pack(side='right', padx=6)
+        return dlg
+
     def quick(self):
-        if self.current: self.start([self.current],None,False,False,'auto','svga_s3',False)
+        if not self.current:
+            return
+        from boot_library import entry_path, preferred_boot_id
+        method = self.state.get('dosbox_quick_method', 'Mount without booting')
+        if method == 'Boot from library':
+            entries = self.catalog_data.get('boot_disks', {})
+            key = preferred_boot_id(entries, self.state.get('default_boot_disks', {}).get(self.collection.id))
+            entry = entries.get(key)
+            if not entry:
+                self.launch_dialog()
+                return
+            try:
+                boot = entry_path(self.collection, entry)
+            except (OSError, ValueError) as error:
+                self.error(error)
+                return
+            self.start([boot], self.current, True, False, 'auto', 'svga_s3', False)
+        else:
+            self.start([self.current], None, method == 'Boot selected disk', False, 'auto', 'svga_s3', False)
+
     def launch_dialog(self):
-        if not self.current or self.session: return
-        win=tk.Toplevel(self.win); win.title('Configure DOSBox session'); win.transient(self.win); win.grab_set(); win.geometry('660x490'); frame=ttk.Frame(win,padding=14); frame.pack(fill='both',expand=True); images=[self.current]; b=[None]; boot=tk.BooleanVar(); workspace=tk.BooleanVar(value=True); preserve=tk.BooleanVar(); cycles=tk.StringVar(value='auto'); machine=tk.StringVar(value='svga_s3'); btext=tk.StringVar(value='None')
-        ttk.Label(frame,text='Drive A: / boot disk queue',style='Sub.TLabel').pack(anchor='w'); queue=tk.Listbox(frame,height=5); queue.pack(fill='x',pady=5); queue.insert('end',str(self.current)); buttons=ttk.Frame(frame); buttons.pack(fill='x')
+        if not self.current or self.session:
+            return
+        from boot_library import assignment
+        from boot_ui import library_picker
+        win = tk.Toplevel(self.win)
+        win.title('Configure DOSBox session')
+        win.transient(self.win)
+        frame, footer = dialog_layout(win)
+        source = self.current
+        saved = self.state.get('dosbox_startup', {})
+        method = tk.StringVar(win, value=saved.get('method', self.state.get('dosbox_quick_method', 'Mount without booting')))
+        ttk.Label(frame, text='Startup method').pack(anchor='w')
+        methods = ttk.Combobox(frame, textvariable=method, state='readonly', width=32,
+                               values=('Mount without booting', 'Boot selected disk', 'Boot from library'))
+        methods.pack(anchor='w')
+        chooser, selection = library_picker(self, frame, 'DOSBox', saved.get('boot_disk'))
+        chooser.pack(fill='x', pady=5)
+        images = [source]
+        other = None
+        swap = tk.BooleanVar(win)
+        workspace = tk.BooleanVar(win, value=True)
+        preserve = tk.BooleanVar(win)
+        cycles = tk.StringVar(win, value='auto')
+        machine = tk.StringVar(win, value='svga_s3')
+        labels = tk.StringVar(win)
+        ttk.Label(frame, textvariable=labels, wraplength=620).pack(anchor='w', pady=5)
+        listing = tk.Listbox(frame, height=3)
+        listing.pack(fill='x', pady=5)
+
+        def update(*_):
+            library = method.get() == 'Boot from library'
+            chooser.configure(state='readonly' if library else 'disabled')
+            drive_a = chooser.get() or 'Choose a library boot disk' if library else source.name
+            drive_b = other.name if other else source.name if library else 'Empty'
+            if swap.get():
+                drive_a, drive_b = drive_b, drive_a
+            labels.set(f'A: {drive_a}\nB: {drive_b}')
+            listing.delete(0, 'end')
+            for disk in images[1:]:
+                listing.insert('end', disk.name)
+
         def add():
-            p=self.pick()
-            if p: images.append(p); queue.insert('end',str(p))
+            path = self.pick()
+            if path:
+                images.append(path)
+                update()
+
         def remove():
-            s=queue.curselection()
-            if s and s[0]>0: images.pop(s[0]); queue.delete(s[0])
-        self.btn(buttons,'Add swap disk…',add); self.btn(buttons,'Remove',remove)
-        row=ttk.Frame(frame); row.pack(fill='x',pady=8); ttk.Label(row,text='Drive B:').pack(side='left'); ttk.Label(row,textvariable=btext).pack(side='left',fill='x',expand=True)
-        def set_b():
-            p=self.pick()
-            if p: b[0]=p; btext.set(p.name)
-        def clear_b(): b[0]=None; btext.set('None')
-        self.btn(row,'Choose…',set_b); self.btn(row,'Clear',clear_b)
-        ttk.Checkbutton(frame,text='Boot from A: (no host-folder C: in boot mode)',variable=boot).pack(anchor='w'); ttk.Checkbutton(frame,text='Mount dedicated persistent C: workspace (normal mode)',variable=workspace).pack(anchor='w'); ttk.Checkbutton(frame,text='Offer to save changed working images when DOSBox closes',variable=preserve).pack(anchor='w')
-        row=ttk.Frame(frame); row.pack(fill='x',pady=10); ttk.Label(row,text='CPU cycles:').pack(side='left'); ttk.Combobox(row,textvariable=cycles,values=('auto','max','300','1000','3000','10000','30000'),state='readonly',width=10).pack(side='left',padx=6); ttk.Label(row,text='Machine:').pack(side='left'); ttk.Combobox(row,textvariable=machine,values=('svga_s3','vgaonly','ega','cga','hercules','tandy','pcjr'),state='readonly',width=12).pack(side='left',padx=6)
-        ttk.Label(frame,text='Ctrl+F4 swaps queued disks in supported emulators. Classic DOSBox: use A:/B: or boot queue. Originals are copied, never mounted. C: is writable; use only disposable or backed-up files there.',wraplength=600).pack(anchor='w',pady=6)
+            if listing.curselection():
+                images.pop(listing.curselection()[0] + 1)
+                update()
+
+        def choose_b(clear=False):
+            nonlocal other
+            path = self.pick() if not clear else None
+            if path or clear:
+                other = path
+                update()
+
+        row = ttk.Frame(frame)
+        row.pack(fill='x')
+        self.btn(row, 'Add swap disk…', add)
+        self.btn(row, 'Remove swap disk', remove)
+        self.btn(row, 'Choose additional disk…', choose_b)
+        self.btn(row, 'Clear additional disk', lambda: choose_b(True))
+        ttk.Checkbutton(frame, text='Swap A: and B:', variable=swap, command=update).pack(anchor='w')
+        ttk.Checkbutton(frame, text='Mount local C: workspace when using internal DOS', variable=workspace).pack(anchor='w')
+        ttk.Checkbutton(frame, text='Offer to save modified working images on exit', variable=preserve).pack(anchor='w')
+        row=ttk.Frame(frame); row.pack(fill='x',pady=8)
+        ttk.Label(row,text='CPU cycles').pack(side='left')
+        ttk.Combobox(row,textvariable=cycles,values=('auto','max','300','1000','3000','10000','30000'),state='readonly',width=10).pack(side='left',padx=6)
+        ttk.Label(row,text='Machine').pack(side='left')
+        ttk.Combobox(row,textvariable=machine,values=('svga_s3','vgaonly','ega','cga','hercules','tandy','pcjr'),state='readonly',width=12).pack(side='left',padx=6)
+        ttk.Label(frame, text='The guest boots from A: when booting. A separate B: uses a BIOS floppy slot. '
+                  'Original images stay outside the emulator.', wraplength=620).pack(anchor='w')
+        methods.bind('<<ComboboxSelected>>', update)
+        chooser.bind('<<ComboboxSelected>>', update)
+        update()
+
         def go():
-            if self.start(images,b[0],boot.get(),workspace.get(),cycles.get(),machine.get(),preserve.get()): win.destroy()
-        ttk.Button(frame,text='Launch DOSBox',command=go).pack(side='right'); ttk.Button(frame,text='Cancel',command=win.destroy).pack(side='right',padx=6)
+            startup = method.get()
+            booting = startup != 'Mount without booting'
+            try:
+                key, _, master = selection() if startup == 'Boot from library' else (None, None, None)
+                a, b = assignment(startup, source, master, other, swap=swap.get())
+                if not a:
+                    raise ValueError('Drive A: needs an image. Choose another disk or undo the swap.')
+                if len(images) > 1 and (master is not None or swap.get() or (booting and b)):
+                    raise ValueError('Remove the swap queue to use a library boot disk, an A/B swap, or BIOS drive B:.')
+                if self.start([a, *images[1:]], b, workspace.get() and not booting, booting,
+                              cycles.get(), machine.get(), preserve.get()):
+                    self.state['dosbox_startup'] = dict(method=startup, boot_disk=key)
+                    self.save_state()
+                    win.destroy()
+            except (OSError, ValueError) as error:
+                self.error(error)
+
+        ttk.Button(footer,text='Launch DOSBox',command=go).pack(side='right')
+        ttk.Button(footer,text='Cancel',command=win.destroy).pack(side='right',padx=6)
+        return win
+
     def start(self,images,b,boot,workspace,cycles,machine,preserve):
         if self.session: self.status.set('An emulator session is already running'); return False
         s=None

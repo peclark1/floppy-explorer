@@ -83,3 +83,47 @@ automatic pruning in v0.13. Restore or prune with every Explorer instance closed
 backing up current data. Remove abandoned temporary files only when all writers are
 stopped. The catalog can be restored independently of the media. Existing replication
 can continue unchanged.
+
+## Boot Disk Library in schema 2
+
+v0.13.1 reads and edits schema 1. Saving the first boot definition or applying a
+portable import with boot records explicitly upgrades the catalog to schema 2 in
+a locked transaction. Installing the application or opening the library leaves
+the catalog schema unchanged. The upgrade keeps the previous numbered revision.
+Old clients cannot write the new schema. Upgrade all clients before enabling the
+library in a production collection.
+
+Schema 2 adds a `boot_disks` object keyed by stable UUID. A definition stores a name,
+a collection-relative image reference tagged `archive` or `imported`, verification
+status, compatibility labels and optional OS, version, platform, architecture,
+drive type, geometry, notes and SHA-256. Explorer explicitly copies imported images
+into `Boot Disks` beside the catalog with UUID filenames and verifies their SHA-256
+before use. Emulators receive disposable working copies. Standalone catalogs use the
+same layout and locking protocol.
+
+Removing a definition keeps the original archive image or imported master.
+An interrupted publication can leave an unreferenced imported master. Include
+`Boot Disks` in catalog backups. An earlier catalog revision can still refer to
+an imported master. Portable format v3 carries definitions and omits image bytes.
+Restore imported masters under their UUID filenames before applying an export to
+another catalog. The import preview reports missing or mismatched masters.
+
+## Directory-backed boot disks in schema 3
+
+The Boot Disk Library can use an existing directory of master images without copying
+or renaming them. Use Choose directory on each host to configure its local path to the
+same directory. The path is a host-local collection preference; shared entries hold
+only a single filename (kind `directory`), a stable UUID, and a SHA-256 baseline.
+Files are discovered when the library opens or Refresh library is selected. Discovery
+adds missing definitions but never replaces edits or an existing checksum. An image
+whose bytes change is rejected at launch until the library definition is explicitly
+reviewed. Removing a directory entry leaves the file in place, so the next scan can
+rediscover it. New entries are Unverified even when a standard image size is recognized.
+
+The first discovery that adds entries requires explicit approval to upgrade to schema 3;
+existing schema 1 and 2 catalogs and imported masters are supported. Upgrade all clients
+before using schema 3. Portable format v4 carries directory-backed definitions, not the
+source files or machine-specific directory settings. Configure the source directory
+before importing an export. Back up the external boot disk directory separately along
+with the catalog and any imported masters. Emulator launches continue to use disposable
+working copies.

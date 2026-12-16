@@ -49,6 +49,51 @@ class BoxTests(unittest.TestCase):
         backup=self.cfg.with_name('86box.cfg.fae-backup'); backup.write_bytes(b'keep')
         with self.assertRaises(ValueError): FloppyConfig(self.vm,[self.a],['Auto','Auto'])
         self.assertEqual(backup.read_bytes(),b'keep'); self.assertEqual(self.cfg.read_bytes(),CFG.encode())
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'Linux VM ownership check')
+    def test_recover_missing_session_folder_before_launch(self):
+        old_session = self.root / 'floppy-explorer-ab123'
+        missing = old_session / 'disk-1.img'
+        backup = self.cfg.with_name('86box.cfg.fae-backup')
+        backup.write_bytes(CFG.encode())
+        current = CFG.replace('fdd_01_fn = original.img', f'fdd_01_fn = {missing.as_posix()}')
+        current = current.replace('fdd_01_image_history_01 = original.img',
+                                  f'fdd_01_image_history_01 = {missing.as_posix()}\n'
+                                  'fdd_01_image_history_02 = /personal/disk-1.img')
+        self.cfg.write_text(current + '\n[New settings]\nnew = 42\n')
+        with patch('box86.tempfile.gettempdir', return_value=str(self.root)):
+            with patch('box86.active_native_vm', return_value=True):
+                with self.assertRaisesRegex(ValueError, 'already running'):
+                    FloppyConfig(self.vm, [self.a], ['Auto', 'Auto'])
+            old_session.mkdir()
+            with self.assertRaisesRegex(ValueError, 'verify that the backup is stale'):
+                FloppyConfig(self.vm, [self.a], ['Auto', 'Auto'])
+            self.assertEqual(backup.read_bytes(), CFG.encode())
+            self.assertIn(missing.as_posix(), self.cfg.read_text())
+            old_session.rmdir()
+            session = FloppyConfig(self.vm, [self.a], ['Auto', 'Auto'])
+        session.finish(False)
+        cleaned = self.cfg.read_text()
+        self.assertNotIn(missing.as_posix(), cleaned)
+        self.assertIn('/personal/disk-1.img', cleaned)
+        self.assertIn('fdd_02_fn = old-b.img', cleaned)
+        self.assertIn('new = 42', cleaned)
+        self.assertEqual(self.hdd.read_bytes(), b'installed OS')
+        self.assertFalse(backup.exists())
+
+    def test_nonzero_guest_exit_releases_mount_backup(self):
+        with patch('emulator_profiles.executable', return_value='86Box'):
+            session = ExternalSession([self.a], self.profile(), self.archive)
+        try:
+            session.argv = [sys.executable, '-c', 'raise SystemExit(7)']
+            session.launch()
+            self.assertEqual(session.process.wait(timeout=10), 7)
+            session.started -= 4
+        finally:
+            session.cleanup()
+        self.assertFalse(session.floppy_config.backup.exists())
+        self.assertFalse(session.root.exists())
+        self.assertNotIn(str(session.copies[0]), self.cfg.read_text())
+
     def test_launch_failure_rollback(self):
         with patch('emulator_profiles.executable',return_value='86Box'), patch('emulator_profiles.subprocess.Popen',side_effect=OSError('launch failed')):
             s=ExternalSession([self.a],self.profile(),self.archive)
@@ -56,3 +101,22 @@ class BoxTests(unittest.TestCase):
                 with self.assertRaises(OSError): s.launch()
             finally: s.cleanup()
         self.assertEqual(self.cfg.read_bytes(),CFG.encode()); self.assertFalse(s.root.exists())
+
+    def test_library_boot_rejects_wrong_drive_even_if_explicit(self):
+        boot = self.archive / 'Dos5.0.img'
+        boot.write_bytes(bytes(1440*1024))
+        for selection in ('5.25" 1.2 MB', 'Keep configured drive', 'Auto'):
+            with self.subTest(selection=selection):
+                with self.assertRaisesRegex(ValueError, 'Drive A:'):
+                    FloppyConfig(self.vm, [boot,self.a], [selection,'Auto'], strict=True)
+                self.assertEqual(self.cfg.read_bytes(), CFG.encode())
+                self.assertFalse(self.cfg.with_name('86box.cfg.fae-backup').exists())
+        text = CFG.replace('fdd_01_type = 525_2hd','fdd_01_type = 35_2hd')
+        self.cfg.write_text(text)
+        session = FloppyConfig(self.vm, [boot,self.a], ['Auto','Auto'], strict=True)
+        try:
+            values = fields(self.cfg.read_text())
+            self.assertEqual(values[(SECTION.casefold(),'fdd_01_type')], '35_2hd')
+            self.assertEqual(values[(SECTION.casefold(),'fdd_02_type')], '525_2dd')
+        finally:
+            session.finish(False)
