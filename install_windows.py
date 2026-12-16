@@ -7,7 +7,7 @@ import sys
 from platform_support import find_emulator, locations
 
 APP_FILES=('explorer.py','fat12.py','session.py','archive_index.py','capture_health.py','health_ui.py','historical.py','platform_support.py','emulator_profiles.py','emulator_ui.py','box86.py','content_index.py','recovery.py','dos_backup.py','advanced_ui.py','catalog.py','catalog_ui.py','machine_profiles.py','machine_ui.py',
-           'collections_model.py', 'catalog_store.py', 'migration.py', 'groups.py', 'collection_browser.py', 'collection_ui.py', 'group_ui.py', 'appearance.py','dialog_layout.py','boot_library.py','boot_ui.py')
+           'collections_model.py', 'catalog_store.py', 'migration.py', 'groups.py', 'collection_browser.py', 'collection_ui.py', 'group_ui.py', 'appearance.py','dialog_layout.py','boot_library.py','boot_ui.py','file_export.py')
 
 
 def install_files(source, destination):

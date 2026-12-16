@@ -17,6 +17,7 @@ from collection_browser import CollectionBrowser, inventory
 from collections_model import Collection, lexical_absolute
 from appearance import Appearance, MODES, configure_treeview_rows
 from dialog_layout import dialog_layout
+from file_export import export_selection, open_drag_window, stage_drag
 
 from platform_support import locations, open_host_path
 HOME=Path.home()
@@ -110,7 +111,16 @@ class App(CollectionBrowser):
         emulators=ttk.Frame(right); emulators.pack(fill='x',pady=(0,7)); self.btn(emulators,'86Box…',lambda:box86_dialog(self)); self.btn(emulators,'86Box quick',lambda:box86_dialog(self,quick=True)); self.btn(emulators,'Other emulator…',lambda:external_dialog(self)); self.btn(emulators,'Machine profiles…',lambda:machine_dialog(self)); self.btn(emulators,'Boot disks…',self.open_boot_library)
         tabs=ttk.Notebook(right); self.tabs=tabs; tabs.pack(fill='both',expand=True); contents=ttk.Frame(tabs,padding=8); notes=ttk.Frame(tabs,padding=8); tabs.add(contents,text='Disk contents'); self.contents_tab=contents; tabs.add(notes,text='Archive notes'); health=ttk.Frame(tabs,padding=8); tabs.add(health,text='Capture health'); self.health_tab=health; self.health=HealthPanel(self,health); self.health_dirty=True; tabs.bind('<<NotebookTabChanged>>',self.health_selected)
         profilebar=ttk.Frame(contents); profilebar.pack(fill='x',pady=(0,6)); ttk.Label(profilebar,text='Filesystem profile:').pack(side='left'); self.profile=tk.StringVar(value='Auto'); self.profile_combo=ttk.Combobox(profilebar,textvariable=self.profile,values=self.profile_names,state='readonly',width=39); self.profile_combo.pack(side='left',fill='x',expand=True,padx=5); self.profile_combo.bind('<<ComboboxSelected>>',self.change_profile); self.btn(profilebar,'Custom…',self.custom_profiles); self.preview_status=tk.StringVar(value='Select a disk to browse'); ttk.Label(contents,textvariable=self.preview_status,wraplength=640).pack(anchor='w',pady=(0,6)); self.files=self.tree(contents,('size','type'),('Bytes','Type'),('Filename',)); self.files.column('#0',width=290); self.files.column('size',width=100,anchor='e'); self.files.column('type',width=80); self.files.bind('<Double-1>',lambda e:self.preview())
-        f=ttk.Frame(contents); f.pack(fill='x',pady=(6,0)); self.btn(f,'View text',lambda:self.preview('text')); self.btn(f,'View hex',lambda:self.preview('hex')); self.btn(f,'Extract selected',lambda:self.extract(False)); self.btn(f,'Extract all',lambda:self.extract(True))
+        self.files.configure(selectmode='extended')
+        preview_actions = ttk.Frame(contents)
+        preview_actions.pack(fill='x', pady=(6, 0))
+        self.btn(preview_actions, 'View text', lambda: self.preview('text'))
+        self.btn(preview_actions, 'View hex', lambda: self.preview('hex'))
+        export_actions = ttk.Frame(contents)
+        export_actions.pack(fill='x', pady=(4, 0))
+        self.btn(export_actions, 'Extract selected', lambda: self.extract(False))
+        self.btn(export_actions, 'Extract all', lambda: self.extract(True))
+        self.btn(export_actions, 'Drag selected…', self.drag_selected)
         ttk.Label(notes,text='Notes are stored separately from the archive.').pack(anchor='w'); self.notes=tk.Text(notes,wrap='word',undo=True,height=10); self.notes.pack(fill='both',expand=True,pady=6); self.notes.bind('<<Modified>>',self.note_changed); self.note_button=ttk.Button(notes,text='Save notes',command=self.save_note); self.note_button.pack(anchor='e')
         foot=ttk.Frame(win,padding=(14,8)); foot.pack(fill='x')
         connection_line=ttk.Frame(foot); connection_line.pack(fill='x')
@@ -520,9 +530,31 @@ class App(CollectionBrowser):
         if not e or e.directory or not self.fs: return
         try: data=self.fs.read(e); sample=data[:65536]; mode=mode or ('hex' if b'\0' in sample else 'text'); content=sample.decode('cp437',errors='replace').replace('\r\n','\n').replace('\r','\n') if mode=='text' else '\n'.join(f'{i:06X}  '+ ' '.join(f'{v:02X}' for v in sample[i:i+16]).ljust(47)+'  '+''.join(chr(v) if 32<=v<127 else '.' for v in sample[i:i+16]) for i in range(0,len(sample),16)); w=tk.Toplevel(self.win); w.title(e.path+' — '+mode); w.geometry('850x580'); ttk.Label(w,text=f'{e.size:,} bytes'+(' — preview limited to first 64 KiB' if len(data)>len(sample) else '')).pack(anchor='w'); t=tk.Text(w,wrap='none',font='TkFixedFont'); sy=ttk.Scrollbar(w,command=t.yview); sx=ttk.Scrollbar(w,orient='horizontal',command=t.xview); t.configure(yscrollcommand=sy.set,xscrollcommand=sx.set); sx.pack(side='bottom',fill='x'); sy.pack(side='right',fill='y'); t.pack(fill='both',expand=True); t.insert('1.0',content); t.configure(state='disabled')
         except (OSError,ValueError) as exc: self.error(exc)
+    def export_selection(self):
+        selected = [self.file_ids[row] for row in self.files.selection() if row in self.file_ids]
+        return export_selection(self.entries, selected)
+
+    def drag_selected(self):
+        if not self.fs:
+            return
+        roots, entries = self.export_selection()
+        if not roots:
+            return
+        batch = None
+        try:
+            batch, paths = stage_drag(self.fs, roots, entries, INDEX.parent / 'drag-exports', self.root)
+            open_drag_window(batch, paths)
+        except (OSError, ValueError) as error:
+            if batch is not None:
+                shutil.rmtree(batch, ignore_errors=True)
+            self.error(error)
+
     def extract(self,all_files):
         if not self.fs: return
-        e=self.selected_file(); entries=self.entries if all_files else ([x for x in self.entries if x.path==e.path or x.path.startswith(e.path+'/')] if e else [])
+        if all_files:
+            entries = self.entries
+        else:
+            _, entries = self.export_selection()
         if not entries: return
         parent=filedialog.askdirectory(parent=self.win,initialdir=HOME,title='Choose parent for new extraction folder')
         if not parent: return

@@ -9,7 +9,7 @@ if ! command -v dosbox >/dev/null && ! command -v dosbox-x >/dev/null && ! comma
 fi
 app="${FLOPPY_EXPLORER_APP_DIR:-$HOME/.local/share/floppy-archive-explorer/app}"
 mkdir -p "$app" "$HOME/.local/bin" "$HOME/.local/share/applications"
-install -m 644 explorer.py fat12.py session.py archive_index.py capture_health.py health_ui.py historical.py platform_support.py emulator_profiles.py emulator_ui.py box86.py content_index.py recovery.py dos_backup.py advanced_ui.py catalog.py catalog_ui.py machine_profiles.py machine_ui.py collections_model.py catalog_store.py migration.py groups.py collection_browser.py collection_ui.py group_ui.py appearance.py dialog_layout.py boot_library.py boot_ui.py "$app/"
+install -m 644 explorer.py fat12.py session.py archive_index.py capture_health.py health_ui.py historical.py platform_support.py emulator_profiles.py emulator_ui.py box86.py content_index.py recovery.py dos_backup.py advanced_ui.py catalog.py catalog_ui.py machine_profiles.py machine_ui.py collections_model.py catalog_store.py migration.py groups.py collection_browser.py collection_ui.py group_ui.py appearance.py dialog_layout.py boot_library.py boot_ui.py file_export.py "$app/"
 # Desktop spec requires absolute executable path; avoid shell expansion in Exec.
 FLOPPY_EXPLORER_INSTALL_TARGET="$app" python3 - <<'PY'
 import os
