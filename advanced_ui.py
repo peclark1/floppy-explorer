@@ -4,7 +4,8 @@ from tkinter import ttk, filedialog, messagebox
 from pathlib import Path
 from content_index import ContentIndex
 from archive_index import Match
-from recovery import Geometry, Media, Recovery
+from recovery import Capture, Geometry, Media, Recovery
+from capture_health import expected_layout
 from dos_backup import BackupSet
 from historical import open_fs
 from health_ui import show_text
@@ -206,41 +207,143 @@ def advanced(app,index_path):
     w.protocol('WM_DELETE_WINDOW',close)
 
 def recovery_dialog(app):
-    w=tk.Toplevel(app.win); w.title('IMD recovery / compare captures'); f, footer=dialog_layout(w); files=[]; result=[None]; status=tk.StringVar(value='Select normalized logical IMD capture(s) of the SAME disk. Confirm expected geometry, not merely observed tracks.')
-    bar=ttk.Frame(f); bar.pack(fill='x'); paths=tk.StringVar(value='No IMDs selected'); ttk.Label(f,textvariable=paths,wraplength=1000).pack(anchor='w')
-    def select():
-        p=filedialog.askopenfilenames(parent=w,initialdir=app.current.parent if app.current else app.root,filetypes=[('ImageDisk','*.imd *.IMD')]);
-        if p: files[:]=list(map(Path,p)); paths.set('\n'.join(p)); result[0]=None; tree.delete(*tree.get_children()); status.set('Confirm expected geometry and filesystem, then analyze.')
-    app.btn(bar,'Select IMD capture(s)…',select)
+    w=tk.Toplevel(app.win); w.title('Disk recovery / compare captures'); f, footer=dialog_layout(w)
+    sources=[]; state={'media':None,'recovery':None,'busy':False}
+    status=tk.StringVar(value='Add captures of the SAME physical disk. Confirm the expected layout before analyzing.')
+    bar=ttk.Frame(f); bar.pack(fill='x')
+    step=tk.StringVar(value='2')
+    ttk.Label(bar,text='Physical step:').pack(side='left')
+    ttk.Combobox(bar,textvariable=step,values=('1','2'),state='readonly',width=3).pack(side='left',padx=(2,8))
+    pathlist=tk.Listbox(f,height=4,selectmode='extended'); pathlist.pack(fill='x',pady=4)
+    def invalidate(*args):
+        if state['busy']: return
+        state.update(media=None,recovery=None)
+        records.clear(); tree.delete(*tree.get_children())
+        sync_buttons()
+    def add(fmt):
+        patterns='*.scp *.SCP' if fmt=='SCP' else '*.imd *.IMD'
+        chosen=filedialog.askopenfilenames(parent=w,initialdir=sources[-1].path.parent if sources else app.current.parent if app.current else app.root,filetypes=[(fmt,patterns)])
+        if not chosen: return
+        for name in chosen:
+            path=Path(name)
+            if any(x.path.resolve()==path.resolve() for x in sources): continue
+            source=Capture(path,fmt,1 if fmt=='logical IMD' else int(step.get()))
+            sources.append(source); pathlist.insert('end',f'{fmt} (step {source.step}): {path}')
+        invalidate()
+        status.set('Confirm expected geometry and analyze. Physical step is saved per source when added.')
+    def remove():
+        for i in reversed(pathlist.curselection()):
+            sources.pop(i); pathlist.delete(i)
+        invalidate()
+    add_buttons=[app.btn(bar,'Add logical IMD…',lambda:add('logical IMD')),
+                 app.btn(bar,'Add physical IMD…',lambda:add('physical IMD')),
+                 app.btn(bar,'Add SCP…',lambda:add('SCP')),app.btn(bar,'Remove',remove)]
+    ttk.Label(f,text='Logical IMD: already normalized; physical IMD/SCP: select the actual read step (2 on a 360 KB disk read with an 80-cylinder drive).',wraplength=850).pack(anchor='w')
     g=ttk.Frame(f); g.pack(fill='x',pady=6); vals=[tk.StringVar(value=str(x)) for x in (80,2,9,512,1)]
-    for label,v in zip(('Cylinders','Heads','Sectors/track','Bytes/sector','First sector ID'),vals): ttk.Label(g,text=label).pack(side='left'); ttk.Entry(g,textvariable=v,width=5).pack(side='left',padx=(2,8))
-    kind=tk.StringVar(value='FAT12'); ttk.Combobox(g,textvariable=kind,values=('FAT12','TAR'),state='readonly',width=8).pack(side='left'); ttk.Label(f,textvariable=status,wraplength=1000).pack(anchor='w',pady=6)
-    tree=app.tree(f,('size','status','note'),('Bytes','Data status','Notes'),('Recovered path',)); tree.column('#0',width=280); tree.column('size',width=80); tree.column('status',width=170); tree.column('note',width=390); tree.configure(selectmode='extended')
-    records={}; bar=footer
+    fields=[]
+    for label,v in zip(('Cylinders','Heads','Sectors/track','Bytes/sector','First ID'),vals):
+        ttk.Label(g,text=label).pack(side='left'); fields.append(ttk.Entry(g,textvariable=v,width=5)); fields[-1].pack(side='left',padx=(2,8))
+    def manifest():
+        for s in sources:
+            layout=expected_layout(s.path) if s.format=='logical IMD' else None
+            if layout:
+                c,h,size,ids=layout; ids=sorted(ids)
+                if ids==list(range(ids[0],ids[0]+len(ids))):
+                    for var,value in zip(vals,(c,h,len(ids),size,ids[0])): var.set(str(value))
+                    status.set('Loaded geometry declared by archive.json; confirm it matches the disk.'); return
+        status.set('No usable logical-capture archive.json geometry; enter the expected layout manually.')
+    add_buttons.append(app.btn(g,'Use manifest',manifest))
+    options=ttk.Frame(f); options.pack(fill='x')
+    kind=tk.StringVar(value='FAT12')
+    ttk.Label(options,text='View:').pack(side='left')
+    chooser=ttk.Combobox(options,textvariable=kind,values=('FAT12','TAR','Sector coverage'),state='readonly',width=18); chooser.pack(side='left')
+    ttk.Label(f,textvariable=status,wraplength=950,justify='left').pack(anchor='w',pady=6)
+    tree=app.tree(f,('size','status','note'),('Bytes / sectors','Data status','Notes'),('Recovered path / track',))
+    tree.column('#0',width=220); tree.column('size',width=100); tree.column('status',width=170); tree.column('note',width=360); tree.configure(selectmode='extended',height=10)
+    records={}
+    def sync_buttons():
+        busy=state['busy']; media=state['media']; r=state['recovery']
+        for b in add_buttons+[analyze_button]: b.configure(state='disabled' if busy else 'normal')
+        for field in fields: field.configure(state='disabled' if busy else 'normal')
+        chooser.configure(state='disabled' if busy else 'readonly')
+        for b in (report_button,save_button): b.configure(state='normal' if media and not busy else 'disabled')
+        image_button.configure(state='normal' if media and not busy and media.summary()['complete_img_allowed'] else 'disabled')
+        for b in extract_buttons: b.configure(state='normal' if r and not busy else 'disabled')
     def analyze():
-        result[0]=None; records.clear(); tree.delete(*tree.get_children())
+        if state['busy']: return
+        invalidate()
         try:
-            if not files: raise ValueError('Select IMD files first')
-            if len(files)>1 and not messagebox.askyesno('Compare captures','Confirm all selected files are captures of the SAME physical disk and use the same normalized geometry. Differing good sectors will be withheld.',parent=w): return
-            m=Media(files,Geometry(*(int(v.get()) for v in vals))); r=Recovery(m,kind.get()); result[0]=r
-            for x in r.files:
-                item=tree.insert('','end',text=x.path,values=(x.size,'Available' if x.intact else 'Incomplete',x.note or f'{len(x.bad)} affected sectors')); records[item]=x
-            counts=r.report()['sector_counts']; status.set(f'{len(r.files)} entries; {sum(x.intact for x in r.files)} with available data. '+str(counts)+' • See report for provenance and caveats.')
-        except (OSError,ValueError) as exc: status.set('Cannot recover: '+str(exc)); messagebox.showerror('Recovery',str(exc),parent=w)
+            if not sources: raise ValueError('Add at least one capture first')
+            geometry=Geometry(*(int(v.get()) for v in vals)); selected=list(sources); fs=kind.get()
+            if not messagebox.askyesno('Confirm geometry and disk identity',
+                f'{geometry.cylinders} cylinders × {geometry.heads} heads × {geometry.sectors} sectors × {geometry.size} bytes.\\n'
+                'Confirm this is the expected geometry and all sources are from the SAME physical disk. Good-sector conflicts are withheld.',parent=w): return
+        except (OSError,ValueError) as exc:
+            status.set(str(exc)); return
+        state['busy']=True; sync_buttons(); status.set('Analyzing captures offline… SCP decoding may take several minutes.')
+        events=queue.Queue()
+        def worker():
+            try:
+                m=Media(selected,geometry); r=None; note=''
+                if fs!='Sector coverage':
+                    try: r=Recovery(m,fs)
+                    except (OSError,ValueError) as exc: note=str(exc)
+                events.put((m,r,note))
+            except Exception as exc: events.put((None,None,str(exc)))
+        def poll():
+            if not w.winfo_exists(): return
+            try: m,r,note=events.get_nowait()
+            except queue.Empty: w.after(100,poll); return
+            state.update(busy=False,media=m,recovery=r); sync_buttons()
+            if not m: status.set('Cannot analyze: '+note); return
+            if r:
+                for x in r.files:
+                    item=tree.insert('','end',text=x.path,values=(x.size,'Available' if x.intact else 'Incomplete',x.note or f'{len(x.bad)} affected sectors')); records[item]=x
+            else:
+                for t in m.report()['tracks']:
+                    tree.insert('','end',text=f"{t['cylinder']}/{t['head']}",values=(f"{t['good']}/{t['expected']}",'Complete' if t['good']==t['expected'] else 'Incomplete',str(t['status_counts'])))
+            c=m.summary()
+            status.set(f"{c['good_sectors']:,}/{c['expected_sectors']:,} recorded-good sectors ({c['recovery_percent']:.1f}%) • "
+                       f"{c['absent_sectors']} absent • {c['unavailable_sectors']} unavailable • {c['crc_error_sectors']} CRC errors • "
+                       f"{c['conflicting_sectors']} conflicts • {c['deleted_mark_sectors']} deleted marks • {c['layout_anomalies']} layout anomalies. "
+                       + ('Complete logical IMG available.' if c['complete_img_allowed'] else 'Complete IMG withheld.')
+                       + (f'\\nFilesystem recovery unavailable: {note}' if note else '')
+                       + (f'\\n{len(r.files)} entries; {sum(x.intact for x in r.files)} with available data.' if r else ''))
+        threading.Thread(target=worker,daemon=True).start(); w.after(100,poll)
+    def report():
+        r=state['recovery']; m=state['media']
+        return r.report() if r else m.report()
+    def source_paths(): return [s.path for s in sources]
     def extract(selected=False):
-        r=result[0]
+        r=state['recovery']
         if not r: return
         names={records[i].path for i in tree.selection()} if selected else None
         if selected and not names: return
         if any(x.intact and x.note.startswith('Resynchronized') and (names is None or x.path in names) for x in r.files) and not messagebox.askyesno('Provisional TAR files','Some files have checksum-valid headers after a gap, but their membership in the original archive is uncertain. Include these candidates in the output?',parent=w): return
         try:
-            p=new_output(app,w,'imd-recovery',files)
+            p=new_output(app,w,'imd-recovery',source_paths())
             if p:
                 n=r.export(p,names)
                 with p.with_name(p.name+'.json').open('x',encoding='utf-8') as out: json.dump(r.report(),out,indent=2)
                 status.set(f'Extracted {n} files to {p}. Incomplete files withheld; JSON report saved alongside.')
         except (OSError,ValueError) as exc: messagebox.showerror('Recovery',str(exc),parent=w)
-    app.btn(bar,'Analyze',analyze); app.btn(bar,'Extract selected intact',lambda:extract(True)); app.btn(bar,'Extract all intact',extract); app.btn(bar,'View report',lambda:show_text(w,'Recovery report',json.dumps({k:v for k,v in result[0].report().items() if k!='sector_provenance'},indent=2)) if result[0] else None); app.btn(bar,'Save JSON report',lambda:save_report(app,w,result[0].report(),files) if result[0] else None)
+    def export_img():
+        if not state['media']: return
+        try:
+            p=new_output(app,w,'recovered-disk',source_paths())
+            if p:
+                image=state['media'].export_image(p)
+                status.set(f'Complete reconstructed logical image: {image}. Provenance saved alongside.')
+        except (OSError,ValueError) as exc: messagebox.showerror('Recovery',str(exc),parent=w)
+    controls=ttk.Frame(footer); controls.pack(fill='x')
+    analyze_button=app.btn(controls,'Analyze',analyze)
+    report_button=app.btn(controls,'View report',lambda:show_text(w,'Recovery report',json.dumps({k:v for k,v in report().items() if k!='sector_provenance'},indent=2)))
+    save_button=app.btn(controls,'Save JSON report',lambda:save_report(app,w,report(),source_paths()))
+    image_button=app.btn(controls,'Save complete IMG…',export_img)
+    extract_row=ttk.Frame(footer); extract_row.pack(fill='x',pady=(4,0))
+    extract_buttons=[app.btn(extract_row,'Extract selected intact',lambda:extract(True)),app.btn(extract_row,'Extract all intact',extract)]
+    for v in vals+[kind]: v.trace_add('write',invalidate)
+    sync_buttons()
 
 def backup_dialog(app):
     w=tk.Toplevel(app.win); w.title('DOS BACKUP restoration (2.x–3.2x)'); f, footer=dialog_layout(w); state=[None]; sources=[]; status=tk.StringVar(value='Select IMG files from ONE backup set. Internal volume numbers, dates and file-part headers are used; never filenames alone.'); ttk.Label(f,textvariable=status,wraplength=850).pack(anchor='w',pady=8)
