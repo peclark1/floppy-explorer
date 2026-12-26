@@ -131,9 +131,66 @@ def inventory(root,cancel=lambda:False,progress=lambda n:None):
             try:
                 total+=p.stat().st_size
                 if ext=='.imd':
-                    report=read_imd(p); reports.append((p,report.status,report.missing,report.errors,report.deleted,None))
+                    report=read_imd(p)
+                    coverage=expected_coverage(report,expected_layout(p))
+                    state=report.status
+                    if coverage and coverage['good']<coverage['expected']:
+                        state='Incomplete expected layout'
+                    reports.append((p,state,report.missing,report.errors,report.deleted,None))
             except (OSError,ValueError) as e:
                 if ext=='.imd': reports.append((p,'Parse/read failure',0,0,0,str(e)))
                 else: scan_errors.append(f'{p}: {e}')
         if counts: rows.append((Path(directory),dict(counts),total,reports)); progress(len(rows))
     return rows,scan_errors
+
+def expected_layout(path):
+    """Read declared capture geometry, never infer absent tracks from the IMD.
+
+    Only the logical read artifact is associated with this archive manifest;
+    probe/physical-scan files require explicit geometry and step.
+    """
+    import json, re
+    p=Path(path)
+    if not re.search(r'-read\d+\.imd$',p.name,re.I): return None
+    try:
+        meta=p.with_name('archive.json')
+        if meta.stat().st_size>1024*1024: return None
+        m=json.loads(meta.read_text(encoding='utf-8'))
+        detected=m.get('detected_geometry',{})
+        c=m.get('cylinders',detected.get('cylinders'))
+        h=m.get('heads',detected.get('heads'))
+        layouts=m.get('track_layouts',[])
+        if len(layouts)==1:
+            size=layouts[0]['sector_size']; ids=tuple(layouts[0]['sector_ids'])
+        elif not layouts:
+            size=m['sector_size']; count=m['sectors_per_track']
+            if type(count)!=int or not 1<=count<=64: return None
+            ids=tuple(range(1,count+1))
+        else: return None
+        if type(c)!=int or type(h)!=int or type(size)!=int or not (1<=c<=256 and 1<=h<=2 and 0<size<=8192 and 1<=len(ids)<=64):
+            return None
+        if len(set(ids))!=len(ids) or any(type(i)!=int or not 0<=i<=255 for i in ids): return None
+        return c,h,size,ids
+    except (OSError,ValueError,TypeError,KeyError,AttributeError,OverflowError):
+        return None
+
+
+def expected_coverage(imd, layout):
+    """Coverage for a uniform declared logical layout, or None if inconsistent."""
+    if layout is None: return None
+    c,h,size,ids=layout
+    expected={(i,j,r) for i in range(c) for j in range(h) for r in ids}
+    recorded={}; tracks=set()
+    for t in imd.tracks:
+        if (t.cylinder,t.head) in tracks or not (0<=t.cylinder<c and 0<=t.head<h):
+            return None
+        tracks.add((t.cylinder,t.head))
+        for s in t.sectors:
+            k=(s.cylinder,s.head,s.id)
+            if k not in expected or k in recorded or s.size!=size or k[:2]!=(t.cylinder,t.head):
+                return None
+            recorded[k]=s.kind
+    good=sum(k in (1,2,3,4) for k in recorded.values())
+    return {'expected':len(expected),'good':good,'percent':100*good/len(expected),
+            'absent':len(expected)-len(recorded),'missing_tracks':sorted({(i,j) for i in range(c) for j in range(h)}-tracks),
+            'unavailable':sum(k==0 for k in recorded.values()),'crc':sum(k>=5 for k in recorded.values())}

@@ -3,7 +3,7 @@ import queue, threading, tkinter as tk
 from tkinter import ttk, filedialog
 from pathlib import Path
 from collections import Counter
-from capture_health import read_imd, matching_imds, raw_hint, inventory, MODES, TYPES
+from capture_health import read_imd, matching_imds, raw_hint, inventory, MODES, TYPES, expected_layout, expected_coverage
 
 class HealthPanel:
     def __init__(self,app,frame):
@@ -15,7 +15,7 @@ class HealthPanel:
         for col,width in (('#0',75),('mode',115),('sectors',65),('missing',85),('crc',75),('deleted',90)): self.tracks.column(col,width=width,minwidth=45,stretch=True)
         self.tracks.tag_configure('issue',foreground='#a12619'); self.tracks.tag_configure('review',foreground='#8a5900')
         self.tracks.bind('<Double-1>',lambda e:self.sector_detail()); row=ttk.Frame(frame); row.pack(fill='x',pady=5); app.btn(row,'Sector details…',self.sector_detail); app.btn(row,'IMD comment…',self.comment)
-        ttk.Label(frame,text='Only sectors recorded in IMD are counted; absent IDs or tracks cannot be ruled out. Deleted-data marks alone are not errors.',wraplength=620).pack(anchor='w')
+        ttk.Label(frame,text='Expected coverage uses declared archive geometry when available. Without it, absent IDs or tracks cannot be ruled out. Deleted-data marks alone are not read errors.',wraplength=620).pack(anchor='w')
     def set_image(self,image):
         self.image=image; self.paths=[]; self.choice.set(''); self.combo.configure(values=[]); self.clear()
         if not image:
@@ -74,19 +74,31 @@ class HealthPanel:
         def still_selected():
             return self.image == image and self.active_report == p
 
-        def received(r):
+        def received(result):
+            r,coverage=result
             if not still_selected():
                 return
-            self.report=r; self.summary.set(f'{p.name} — {r.status}\n{r.geometry}\n{r.sectors:,} recorded sectors • {r.missing:,} unavailable • {r.errors:,} CRC errors • {r.deleted:,} deleted marks.\n{r.available_bytes:,}/{r.nominal_bytes:,} recorded bytes have data (includes CRC-error data).'+('\nLayout: '+'; '.join(r.warnings) if r.warnings else '')+'\n'+self.hint())
+            self.report=r; state='Incomplete expected layout' if coverage and coverage['good']<coverage['expected'] else r.status; self.summary.set(f'{p.name} — {state}\n{r.geometry}\n{r.sectors:,} recorded sectors • {r.missing:,} unavailable • {r.errors:,} CRC errors • {r.deleted:,} deleted marks.\n{r.available_bytes:,}/{r.nominal_bytes:,} recorded bytes have data (includes CRC-error data).'+('\nLayout: '+'; '.join(r.warnings) if r.warnings else '')+'\n'+self.hint())
+            if coverage:
+                self.summary.set(self.summary.get()+f"\nExpected coverage (archive.json): {coverage['good']:,}/{coverage['expected']:,} ({coverage['percent']:.1f}%) • {coverage['absent']:,} absent IDs • {len(coverage['missing_tracks'])} missing tracks.")
+            else:
+                self.summary.set(self.summary.get()+'\nExpected coverage unknown; use IMD recovery with explicit geometry.')
             for t in r.tracks:
                 item=self.tracks.insert('','end',text=f'{t.cylinder}/{t.head}',values=(MODES[t.mode],len(t.sectors),t.missing,t.errors,t.deleted),tags=('issue',) if t.missing or t.errors else ('review',) if t.duplicate_ids or not t.sectors else ()); self.track_ids[item]=t
+            if coverage:
+                for c,h in coverage['missing_tracks']:
+                    self.tracks.insert('','end',text=f'{c}/{h}',values=('Not detected',0,'—','—','—'),tags=('issue',))
 
         def failed(error):
             if still_selected():
                 self.summary.set(f'{p.name}: IMD parse/read failure — {error}\n'+self.hint())
 
+        def load_report():
+            r=read_imd(p)
+            return r,expected_coverage(r,expected_layout(p))
+
         def submit():
-            if still_selected() and not self.app.background('health-report',lambda:read_imd(p),received,failed):
+            if still_selected() and not self.app.background('health-report',lambda:load_report(),received,failed):
                 self.frame.after(75,submit)
         submit()
 

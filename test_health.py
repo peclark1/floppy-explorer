@@ -38,3 +38,19 @@ class HealthTests(unittest.TestCase):
         self.assertIn('not verified',raw_hint(360*1024)); self.assertIn('unknown',raw_hint(12345))
 
 if __name__=='__main__': unittest.main()
+
+class CoverageTests(unittest.TestCase):
+    def test_declared_geometry_counts_missing_tracks_and_ids(self):
+        import json
+        from capture_health import expected_layout, expected_coverage
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d); p=root/'disk-read1.imd'
+            p.write_bytes(HEADER+track(kinds=(2,5),ids=(1,2)))
+            (root/'archive.json').write_text(json.dumps({'cylinders':2,'heads':2,
+                'track_layouts':[{'sector_size':128,'sector_ids':[1,2,3]}]}))
+            result=expected_coverage(read_imd(p),expected_layout(p))
+            self.assertEqual((result['good'],result['expected'],result['absent'],result['crc']),(1,12,10,1))
+            self.assertEqual(len(result['missing_tracks']),3)
+            self.assertIsNone(expected_layout(root/'probe-L.imd'))
+            self.assertIsNone(expected_layout(root/'disk-read1.physical-scan.imd'))
+            self.assertIsNone(expected_coverage(read_imd(p),(1,1,128,(1,))))

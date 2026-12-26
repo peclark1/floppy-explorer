@@ -58,3 +58,73 @@ class NewTests(unittest.TestCase):
     def test_absent_track_geometry(self):
         with tempfile.TemporaryDirectory() as d:
             p=Path(d)/'a.imd';g=Geometry(2,2,9);imd(p,bytes(g.length),g,omit=[(1,1)]);m=Media([p],g);self.assertEqual(m.status.count('missing/unavailable'),9)
+
+class SectorRecoveryTests(unittest.TestCase):
+    def test_coverage_export_and_conflict(self):
+        import json
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d); src=root/'sources'; src.mkdir()
+            g=Geometry(2,2,9); data=bytes(range(256))*(g.length//256)
+            a=src/'a.imd'; b=src/'b.imd'; imd(a,data,g,omit=[(1,1)],crc=[0]); imd(b,data,g,bad=[1])
+            old=[hashlib.sha256(p.read_bytes()).digest() for p in (a,b)]
+            m=Media([a],g)
+            self.assertEqual(m.summary()['good_sectors'],26)
+            self.assertEqual(m.summary()['absent_sectors'],9)
+            self.assertEqual(m.summary()['crc_error_sectors'],1)
+            self.assertFalse(m.summary()['complete_img_allowed'])
+            with self.assertRaises(ValueError): m.export_image(root/'incomplete')
+            m=Media([a,b],g); self.assertEqual(m.summary()['recovery_percent'],100)
+            self.assertEqual(m.export_image(root/'recovered').read_bytes(),data)
+            r=json.loads((root/'recovered/recovery.json').read_text())
+            self.assertEqual(r['image_sha256'],hashlib.sha256(data).hexdigest())
+            self.assertEqual(r['sector_provenance'][0]['sources'],[1])
+            self.assertEqual(old,[hashlib.sha256(p.read_bytes()).digest() for p in (a,b)])
+            with self.assertRaises(FileExistsError): m.export_image(root/'recovered')
+            changed=bytearray(data); changed[512*2]=42; imd(b,changed,g)
+            m=Media([a,b],g)
+            self.assertEqual(m.summary()['conflicting_sectors'],1)
+            self.assertEqual(len(m.report()['sector_provenance'][2]['variants']),2)
+            with self.assertRaises(ValueError): m.export_image(root/'conflict')
+
+    def test_physical_step_and_bad_record(self):
+        from recovery import Capture
+        from test_health import HEADER, track
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)/'scan.imd'; g=Geometry(2,1,2,128)
+            p.write_bytes(HEADER+track(c=0,kinds=(2,5))+track(c=1,kinds=(2,),ids=(2,),cs=(0,))+
+                          track(c=2,kinds=(2,2),cs=(1,1)))
+            m=Media([Capture(p,'physical IMD',2)],g)
+            self.assertEqual(m.summary()['good_sectors'],4)
+            self.assertEqual(m.report()['sector_provenance'][1]['observations'][0]['track'],[1,0])
+            with self.assertRaises(ValueError): Media([p],g)
+            p.write_bytes(p.read_bytes()+track(c=3,kinds=(5,),ids=(136,),cs=(1,)))
+            m=Media([Capture(p,'physical IMD',2)],g)
+            self.assertEqual(m.summary()['layout_anomalies'],1)
+            self.assertFalse(m.summary()['complete_img_allowed'])
+
+    def test_deleted_mark_is_not_exportable_as_raw(self):
+        from test_health import HEADER, track
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)/'a.imd';p.write_bytes(HEADER+track(kinds=(4,)))
+            m=Media([p],Geometry(1,1,1,128))
+            self.assertEqual(m.summary()['good_sectors'],1)
+            self.assertEqual(m.summary()['deleted_mark_sectors'],1)
+            self.assertFalse(m.summary()['complete_img_allowed'])
+
+    def test_scp_offline_decode(self):
+        from recovery import Capture
+        from test_health import HEADER, track
+        from unittest.mock import patch
+        from subprocess import CompletedProcess
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)/'disk.scp';p.write_bytes(b'synthetic SCP')
+            def run(command,**kwargs):
+                self.assertEqual(command[1],'convert')
+                self.assertIn('--tracks=c=0-1:h=0-0',command)
+                Path(command[-1]).write_bytes(HEADER+track(kinds=(2,)))
+                return CompletedProcess(command,0,'decoded')
+            with patch('recovery.subprocess.run',side_effect=run):
+                m=Media([Capture(p,'SCP',2)],Geometry(1,1,1,128),gw='gw')
+            self.assertEqual(m.summary()['good_sectors'],1)
+            self.assertIn('decoded_sha256',m.sources[0])
+            self.assertEqual(p.read_bytes(),b'synthetic SCP')
