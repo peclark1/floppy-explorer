@@ -40,6 +40,26 @@ class BrowserGUITests(unittest.TestCase):
             time.sleep(.02)
         self.fail('Timed out waiting for Tk state')
 
+    def test_historical_pc_dialog(self):
+        from historical_pc_ui import historical_pc_dialog
+        import tkinter.ttk as ttk
+        dialog=historical_pc_dialog(self.app,self.base/'historical-pcs')
+        self.win.update()
+        self.assertIsNotNone(dialog)
+        def descendants(widget):
+            for child in widget.winfo_children():
+                yield child
+                yield from descendants(child)
+        widgets=list(descendants(dialog))
+        labels=[str(w.cget('text')) for w in widgets if isinstance(w,ttk.Button)]
+        self.assertIn('Run 86Box',labels)
+        self.assertIn('Duplicate / customize…',labels)
+        self.assertIn('Snapshot machine as OS template…',labels)
+        profiles=next(w for w in widgets if isinstance(w,ttk.Combobox) and
+                      any('IBM PC 5150' in v for v in w.cget('values')))
+        self.assertEqual(len(profiles.cget('values')),10)
+        dialog.destroy()
+
     def test_theme_switch_persists_and_resizes_treeviews(self):
         import json
         from tkinter import font
