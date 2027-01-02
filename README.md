@@ -1,4 +1,42 @@
-# Floppy Archive Explorer — 0.12
+# Floppy Archive Explorer
+
+## Disk-centric Archive Explorer
+
+The default **Disk list** view shows one row per archived disk, including capture-only
+and manifest-only folders. It uses a flat list with set headings, not expandable trees.
+A valid archive.json identifies a disk folder; loose media are associated only by
+matching basename (including Explorer-generated derivative suffixes). Original
+IMG/IMA files are preferred over derivatives. Select the image in the details panel
+to browse a different variant. Double-click a disk to browse its image or decode
+a capture. **Archive files…** lists media; Open folder exposes the original files.
+
+- Grouped by title uses catalog groups first, then inferred disk numbering and
+  normalized names. Disk numbers sort naturally, and likely missing slots and image
+  counts appear in the set heading/details. Inferred grouping is visual only. It
+  does not prove set membership or alter names. Version/platform qualifiers are retained.
+- Search by disk or set name; use the **Without images**, **Needs decoding** and
+  **Incomplete** filters. Image status describes file presence, not verified data
+  integrity. Alternative sorting includes alphabetical, newest media modification,
+  image size (a geometry hint), and decoding status.
+- **Select set** (or double-click the heading) selects all displayed members.
+  Clear filters to include the whole displayed set. Export selected images into a
+  new numbered folder outside the archive, or launch the selected images as a
+  DOSBox swap queue. Use the existing context menu to create/edit named catalog
+  groups. The dedicated Groups view retains overlapping membership and unavailable
+  catalog entries. Folders and All disks remain available as legacy views.
+- **Re-decode…** accepts SCP with an installed Greaseweazle gw executable, a
+  chosen format and optional track specification; it does not require connected
+  hardware. Choose the decoder executable if it is not on PATH. IMD can be converted
+  to IMG with an explicit supported IBM PC geometry only if every expected sector
+  has recorded-good data. The existing IMD file recovery tool is available for
+  incomplete captures.
+- The decoder writes to a temporary candidate and publishes exclusively to a new
+  filename after successful conversion. Confirm if saving a derivative beside the
+  capture; existing media and checksum manifests are never overwritten. The new
+  derivative is not part of the original checksum manifest. Review the decoder log
+  for bad sectors or geometry errors: a produced IMG is not proof of a clean decode.
+  No automatic decoding or archive modification occurs when browsing.
+
 
 ## v0.13 release notes
 
@@ -132,7 +170,7 @@ Windows cannot represent every Unix filename: extraction rejects reserved device
 - Select an image to browse supported filesystems. Double-click a file, or use View text / View hex. Preview is limited to 64 KiB. Extract selected (including a folder) or all into a newly created directory. Original files are read only.
 - Quick launch opens a disposable copy as A: and runs DIR. Launch DOSBox lets you set B:, boot from A:, CPU cycles, graphics machine, optional dedicated writable C: and optional save of changed copies. Exit DOSBox to return to the same selection. DOSBox-X or Staging supports queued A: image swapping; classic DOSBox uses A:/B: or a boot queue. Ctrl+F4 is the standard swap shortcut; emulator-specific settings may vary. Boot mode does not mount the host-folder C: drive.
 - Archive notes, favorites and local SHA-256 baselines are stored in `~/.config/floppy-archive-explorer/state.json` (or XDG_CONFIG_HOME). SHA-256 first records a baseline and subsequently checks against it, not an independently authenticated archive checksum. The dedicated C: workspace is `~/.local/share/floppy-archive-explorer/dosbox-c` (or XDG_DATA_HOME). Keep valuable files and links to archive files out of that writable workspace. DOSBox is not a security sandbox for untrusted software.
-- Archive folder counts indicate files present, not completeness of each capture. FAT-copy mismatch is a warning, not a comprehensive capture-health assessment. Directory preview supports FAT12 with BPB and selected early DOS geometries; uses short 8.3 names, skips deleted and long-name entries; unsupported formats remain launchable but may need a different emulator. No raw flux decoding, full-text file-content search or drag-and-drop. See the historical filesystem section for non-FAT support.
+- Archive folder counts indicate files present, not completeness of each capture. FAT-copy mismatch is a warning, not a comprehensive capture-health assessment. Directory preview supports FAT12 with BPB and selected early DOS geometries; uses short 8.3 names, skips deleted and long-name entries; unsupported formats remain launchable but may need a different emulator. No built-in raw flux decoder or drag-and-drop; SCP re-decoding requires external Greaseweazle. See the historical filesystem section for non-FAT support.
 - To uninstall the GUI, remove `~/.local/bin/floppy-archive-explorer`, `~/.local/share/applications/floppy-archive-explorer.desktop` and `~/.local/share/floppy-archive-explorer/app`. Leave notes and C: workspace intact unless you want to delete them.
 
 ## Collection-wide filename search (0.2)
@@ -142,7 +180,7 @@ The disposable SQLite index is in `~/.cache/floppy-archive-explorer/filename-ind
 
 ## Capture health and collection statistics (0.3)
 - Select an IMG and open the **Capture health** tab. An exact same-stem IMD in its directory is selected automatically only if unique. Other IMDs in the directory are candidates; select the correct capture manually or use Open IMD. Raw-only archives can be inspected via Open IMD even without a selected IMG. IMD records are analyzed read-only, including compressed records, optional cylinder/head maps, mixed sector sizes and variable-size tables. Track rows identify recorded unavailable sectors, CRC-error data and deleted-data address marks. Double-click a track for the sector ID map. Deleted marks alone are not failures.
-- IMG size is only a common PC geometry hint; FAT12 layout comes from the filesystem reader. IMD geometry describes recorded track coordinates, not necessarily physical stepping or the original disk's full geometry. Missing records that are absent from IMD cannot be counted; a report of no recorded errors does not certify a complete capture. SCP files are inventoried but flux is not decoded. No data comparison between IMG and IMD is performed.
+- IMG size is only a common PC geometry hint; FAT12 layout comes from the filesystem reader. IMD geometry describes recorded track coordinates, not necessarily physical stepping or the original disk's full geometry. Missing records that are absent from IMD cannot be counted; a report of no recorded errors does not certify a complete capture. SCP files are inventoried; explicit re-decoding uses an external Greaseweazle executable. No data comparison between IMG and IMD is performed.
 - **Collection stats…** scans all media folders under the current archive root, including folders with no IMG. It counts file types, stored bytes and per-IMD status; double-click a folder for individual IMD results. Counts are per file/folder, not unique physical disks or verified capture sets. Scans run in a worker thread; Stop returns partial results. Reopen the window for a fresh scan. Parse failures are separate from recorded media errors. No archives are modified.
 - IMD format reference: https://old-file-viewer.bobpritchett.com/docs/imagedisk-format/ (ImageDisk format and sector record definitions).
 
@@ -203,7 +241,7 @@ Real-media validation (private test inputs, not included in this distribution):
 - **MAME**: default example arguments `["ibm5170", "-flop1", "{disk1}"]`. Substitute the appropriate machine and device switches (use MAME's `-listmedia` for the machine). For two floppy drives, add `"-flop2", "{disk2}"` only if supported. Add `"-rompath", "/your/roms"` if needed. See https://docs.mamedev.org/usingmame/usingmame.html.
 - **SIMH**: configure the exact simulator, e.g. `altairz80`, and startup commands appropriate to the emulated controller. The default example attaches the first copy but leaves `boot dsk0` commented out; do not boot until the machine and format are correct. The startup file uses relative copied image filenames and runs in the temporary directory. Linux needs GNOME Terminal or xterm for interactive SIMH. Windows uses a new console.
 - **Custom**: trusted foreground executable and arguments as a JSON array (no shell expansion). `{disk1}` through `{disk4}` resolve to copies; `{session}` is the temporary folder; `{script}` is the SIMH startup file. Include `{disk1}` in the arguments or SIMH startup script. Do not enter original archive paths or launch a detached process: the copies are cleaned up when the tracked process exits. External emulators are not sandboxed, and the explorer cannot guarantee the behavior of custom scripts or externally configured machines.
-- Use Replace disk 1 or Add disk to select IMD, SCP, DSK, 86F, TD0, IMG or IMA images. Actual support depends on the emulator/controller. No format conversion occurs. If there is no selected IMG, Other emulator opens a file chooser. The original archive listing and filesystem browser still focus on IMG/IMA.
+- Use Replace disk 1 or Add disk to select IMD, SCP, DSK, 86F, TD0, IMG or IMA images. Actual support depends on the emulator/controller. No format conversion occurs. If there is no selected IMG, Other emulator opens a file chooser. The filesystem browser focuses on IMG/IMA; the disk list also shows capture-only archives.
 - Modified floppy copies can optionally be saved outside the archive root when a session ends. A persistent 86Box VM's own storage is separate. The main window remains open and monitors the foreground process.
 
 **Custom CP/M profiles**: click Custom… next to the filesystem selector and enter a JSON object such as:

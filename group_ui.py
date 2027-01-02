@@ -242,6 +242,10 @@ def browser_menu(app, event):
         app.tabs.select(1)
         app.notes.focus_set()
 
+    if app.view.get() == 'Disk list':
+        command('Select displayed set', app.select_set, bool(row in app.set_rows or any(row in rows for rows in app.set_rows.values())))
+        command('Export selected images…', lambda: __import__('disk_actions').export_images(app), bool(app.selected_disks()))
+        menu.add_separator()
     command('Create group from selected disks…', lambda: edit_group(app, paths=paths), writable and bool(paths))
     command('Add to existing group…', lambda: choose_group(app, app.win, add), writable and bool(paths and groups))
     command('Remove from selected group', remove, writable and bool(key in related))

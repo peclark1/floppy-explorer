@@ -204,9 +204,9 @@ def advanced(app,index_path):
         w.destroy()
     w.protocol('WM_DELETE_WINDOW',close)
 
-def recovery_dialog(app):
-    w=tk.Toplevel(app.win); w.title('IMD recovery / compare captures'); w.geometry('1050x650'); f=ttk.Frame(w,padding=12); f.pack(fill='both',expand=True); files=[]; result=[None]; status=tk.StringVar(value='Select normalized logical IMD capture(s) of the SAME disk. Confirm expected geometry, not merely observed tracks.')
-    bar=ttk.Frame(f); bar.pack(fill='x'); paths=tk.StringVar(value='No IMDs selected'); ttk.Label(f,textvariable=paths,wraplength=1000).pack(anchor='w')
+def recovery_dialog(app, initial=()):
+    w=tk.Toplevel(app.win); w.title('IMD recovery / compare captures'); w.geometry('1050x650'); f=ttk.Frame(w,padding=12); f.pack(fill='both',expand=True); files=list(initial); result=[None]; status=tk.StringVar(value='Select normalized logical IMD capture(s) of the SAME disk. Confirm expected geometry, not merely observed tracks.')
+    bar=ttk.Frame(f); bar.pack(fill='x'); paths=tk.StringVar(value='\n'.join(map(str, files)) or 'No IMDs selected'); ttk.Label(f,textvariable=paths,wraplength=1000).pack(anchor='w')
     def select():
         p=filedialog.askopenfilenames(parent=w,initialdir=app.current.parent if app.current else app.root,filetypes=[('ImageDisk','*.imd *.IMD')]);
         if p: files[:]=list(map(Path,p)); paths.set('\n'.join(p)); result[0]=None; tree.delete(*tree.get_children()); status.set('Confirm expected geometry and filesystem, then analyze.')

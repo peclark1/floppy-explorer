@@ -131,6 +131,7 @@ class Appearance:
             elif isinstance(widget, ttk.Treeview):
                 widget.tag_configure('issue', foreground=p['error'])
                 widget.tag_configure('review', foreground=p['warning'])
+                widget.tag_configure('set-header', background=p['control'], foreground=p['text'])
             if recursive:
                 for child in widget.winfo_children():
                     self.paint(child, True)

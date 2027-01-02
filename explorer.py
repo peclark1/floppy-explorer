@@ -16,6 +16,8 @@ from machine_ui import machine_dialog
 from collection_browser import CollectionBrowser, inventory
 from collections_model import Collection, lexical_absolute
 from appearance import Appearance, MODES, configure_treeview_rows
+from disk_browser import SORTS, FILTERS
+from disk_actions import decode_dialog, export_images
 
 from platform_support import locations, open_host_path
 HOME=Path.home()
@@ -63,7 +65,10 @@ class App(CollectionBrowser):
         self.begin_background()
         self.connection = tk.StringVar()
         self.active_disk = tk.StringVar()
-        self.view = tk.StringVar(value=self.state.get('browser_view', 'Folders'))
+        # Upgrade the old folder-first default to the disk-centric browser.
+        self.view = tk.StringVar(value=self.state.get('disk_browser_view', 'Disk list'))
+        self.sort = tk.StringVar(value=self.state.get('disk_sort', SORTS[0]))
+        if self.sort.get() not in SORTS: self.sort.set(SORTS[0])
         self.search=tk.StringVar(); self.filter=tk.StringVar(value='All disks'); self.status=tk.StringVar(value='Ready'); self.path_text=tk.StringVar(value=str(self.root)); self.details=tk.StringVar(); self.fav_text=tk.StringVar(value='☆ Favorite'); self.save_changes=tk.BooleanVar(value=False)
         win.title('Floppy Archive Explorer 0.13'); win.geometry(self.state.get('geometry','1180x760')); win.minsize(850,560); win.protocol('WM_DELETE_WINDOW',self.close)
         self.appearance = Appearance(win, self.state.get('appearance', 'System'))
@@ -74,19 +79,45 @@ class App(CollectionBrowser):
         theme.bind('<<ComboboxSelected>>',lambda _:self.change_appearance())
         bar=ttk.Frame(win,padding=(14,0,14,10)); bar.pack(fill='x'); ttk.Label(bar,text='Archive:').pack(side='left'); ttk.Entry(bar,textvariable=self.path_text,state='readonly').pack(side='left',fill='x',expand=True,padx=6); self.btn(bar,'Collections…',self.choose_root); self.btn(bar,'Open IMG…',self.open_image); self.btn(bar,'Refresh',self.refresh_all); self.btn(bar,'Find files…',self.find_files); self.btn(bar,'Archive management…',lambda:catalog_dialog(self))
         panes=ttk.Panedwindow(win,orient='horizontal'); panes.pack(fill='both',expand=True,padx=14)
-        left=ttk.Frame(panes,padding=(0,0,8,0)); right=ttk.Frame(panes,padding=(8,0,0,0)); panes.add(left,weight=1); panes.add(right,weight=2)
+        left=ttk.Frame(panes,padding=(0,0,8,0)); right=ttk.Frame(panes,padding=(8,0,0,0)); panes.add(left,weight=1); panes.add(right,weight=1)
         viewbar=ttk.Frame(left); viewbar.pack(fill='x')
         ttk.Label(viewbar,text='Disk browser',style='Sub.TLabel').pack(side='left')
-        view_selector=ttk.Combobox(viewbar,textvariable=self.view,values=('Folders','Groups','All disks'),state='readonly',width=11)
+        view_selector=ttk.Combobox(viewbar,textvariable=self.view,values=('Disk list','Folders','Groups','All disks'),state='readonly',width=11)
         view_selector.pack(side='right'); view_selector.bind('<<ComboboxSelected>>',lambda _:self.change_view())
-        q=ttk.Frame(left); q.pack(fill='x',pady=6); ttk.Entry(q,textvariable=self.search).pack(side='left',fill='x',expand=True); combo=ttk.Combobox(q,textvariable=self.filter,values=('All disks','Favorites','Recent'),state='readonly',width=11); combo.pack(side='left',padx=(5,0)); combo.bind('<<ComboboxSelected>>',lambda e:self.populate()); self.search.trace_add('write',lambda *_:self.populate())
-        self.disks=self.tree(left,('size',),('Size',),('Disk / image',)); self.disks.column('#0',width=280); self.disks.column('size',width=80,anchor='e'); self.disks.configure(selectmode='extended')
+        sortbar=ttk.Frame(left); sortbar.pack(fill='x',pady=(4,0))
+        ttk.Label(sortbar,text='Sort:').pack(side='left')
+        sorter=ttk.Combobox(sortbar,textvariable=self.sort,values=SORTS,state='readonly',width=20)
+        sorter.pack(side='left',fill='x',expand=True,padx=4)
+        sorter.bind('<<ComboboxSelected>>',lambda _:self.change_sort())
+        self.btn(sortbar,'Select set',self.select_set)
+        q=ttk.Frame(left); q.pack(fill='x',pady=6); ttk.Entry(q,textvariable=self.search).pack(side='left',fill='x',expand=True); combo=ttk.Combobox(q,textvariable=self.filter,values=FILTERS,state='readonly',width=15); combo.pack(side='left',padx=(5,0)); combo.bind('<<ComboboxSelected>>',lambda e:self.populate()); self.search.trace_add('write',lambda *_:self.populate())
+        self.disks=self.tree(left,('status','size'),('Image status','Size'),('Archived disk',)); self.disks.column('#0',width=290,minwidth=160); self.disks.column('status',width=145,minwidth=100); self.disks.column('size',width=72,anchor='e',stretch=False); self.disks.configure(selectmode='extended')
+        holder=self.disks.master
+        vertical=next(w for w in holder.winfo_children() if isinstance(w,ttk.Scrollbar))
+        self.disks.pack_forget(); vertical.pack_forget()
+        holder.columnconfigure(0,weight=1); holder.rowconfigure(0,weight=1)
+        self.disks.grid(row=0,column=0,sticky='nsew'); vertical.grid(row=0,column=1,sticky='ns')
+        horizontal=ttk.Scrollbar(holder,orient='horizontal',command=self.disks.xview)
+        horizontal.grid(row=1,column=0,sticky='ew'); self.disks.configure(xscrollcommand=horizontal.set)
         self.disks.bind('<<TreeviewSelect>>',self.select_disk)
-        self.disks.bind('<Double-1>',lambda e:self.launch_dialog() if self.disks.identify_row(e.y) in self.archive_ids and len(self.selected_disks()) == 1 else None)
+        self.disks.bind('<Double-1>',self.disk_double_click)
         self.disks.bind('<Button-3>',self.browser_menu); self.disks.bind('<Shift-F10>',self.browser_menu)
         ttk.Label(left,textvariable=self.active_disk,wraplength=350).pack(anchor='w')
         a=ttk.Frame(left); a.pack(fill='x',pady=6); self.favorite_button=ttk.Button(a,textvariable=self.fav_text,command=self.favorite); self.favorite_button.pack(side='left'); self.btn(a,'Open folder',self.open_folder); self.btn(a,'Collection stats…',lambda:collection(self))
         extras=ttk.Frame(left); extras.pack(fill='x',pady=(0,6)); self.btn(extras,'Content search…',lambda:advanced(self,INDEX.with_name('content-index-v1.sqlite3'))); self.btn(extras,'IMD recovery…',lambda:recovery_dialog(self)); self.btn(extras,'DOS BACKUP…',lambda:backup_dialog(self))
+        self.archive_panel=ttk.LabelFrame(right,text='Archived disk',padding=8)
+        self.archive_panel.pack(fill='x',pady=(0,8))
+        self.archive_summary=tk.StringVar()
+        ttk.Label(self.archive_panel,textvariable=self.archive_summary,wraplength=640).pack(anchor='w',fill='x')
+        imagebar=ttk.Frame(self.archive_panel); imagebar.pack(fill='x',pady=(4,0))
+        ttk.Label(imagebar,text='Image:').pack(side='left')
+        self.image_choice=tk.StringVar()
+        self.image_combo=ttk.Combobox(imagebar,textvariable=self.image_choice,state='disabled')
+        self.image_combo.pack(side='left',fill='x',expand=True,padx=5)
+        self.image_combo.bind('<<ComboboxSelected>>',self.choose_archive_image)
+        self.decode_button=self.btn(imagebar,'Re-decode…',self.decode_archive)
+        self.artifacts_button=self.btn(imagebar,'Archive files…',self.archive_files)
+        self.export_button=self.btn(imagebar,'Export selected…',lambda:export_images(self))
         ttk.Label(right,textvariable=self.details,wraplength=650,justify='left').pack(anchor='w',fill='x',pady=(0,8))
         actions=ttk.Frame(right); actions.pack(fill='x',pady=(0,7)); self.btn(actions,'Launch DOSBox…',self.launch_dialog); self.btn(actions,'Quick launch',self.quick); self.btn(actions,'SHA-256',self.checksum); self.btn(actions,'C: workspace',lambda:self.open_path(WORK,create=True))
         emulators=ttk.Frame(right); emulators.pack(fill='x',pady=(0,7)); self.btn(emulators,'86Box…',lambda:box86_dialog(self)); self.btn(emulators,'86Box quick',lambda:box86_dialog(self,quick=True)); self.btn(emulators,'Other emulator…',lambda:external_dialog(self)); self.btn(emulators,'Machine profiles…',lambda:machine_dialog(self))
@@ -134,9 +165,73 @@ class App(CollectionBrowser):
         self.refresh()
 
     def change_view(self):
+        self.state['disk_browser_view'] = self.view.get()
         self.state['browser_view'] = self.view.get()
+        if self.view.get() != 'Disk list' and self.filter.get() not in FILTERS[:3]:
+            self.filter.set('All disks')
         self.save_state()
         self.populate()
+
+    def change_sort(self):
+        self.state['disk_sort'] = self.sort.get()
+        self.save_state()
+        self.populate()
+
+    def update_archive_panel(self, disk):
+        if not hasattr(self, 'archive_panel'):
+            return
+        self.archive_summary.set(f'{disk.title}  •  {disk.status}  •  {len(disk.files)} media files' if disk else 'Select an archived disk')
+        self.image_combo.configure(values=[p.name for p in disk.images] if disk else (),
+                                   state='readonly' if disk and disk.images else 'disabled')
+        selected = self.archive_ids.get(self.disks.focus())
+        self.image_choice.set(selected.name if disk and selected in disk.images else '')
+        if disk and selected in disk.images:
+            from capture_health import raw_hint
+            self.archive_summary.set(self.archive_summary.get() + '\n' + raw_hint(self.inventory_sizes[selected]))
+        self.decode_button.state(['!disabled'] if disk and disk.captures else ['disabled'])
+        self.artifacts_button.state(['!disabled'] if disk else ['disabled'])
+        self.export_button.state(['!disabled'] if self.selected_disks() else ['disabled'])
+
+    def choose_archive_image(self, event=None):
+        disk = self.active_archive
+        if disk:
+            path = next((p for p in disk.images if p.name == self.image_choice.get()), None)
+            row = self.disks.focus()
+            if path and row in self.disk_rows:
+                self.archive_ids[row] = path
+                self.disks.set(row, 'size', f'{self.inventory_sizes[path]/1024:g} KiB')
+                self.show_disk(path)
+                self.update_archive_panel(disk)
+
+    def disk_double_click(self, event):
+        row = self.disks.identify_row(event.y)
+        if self.view.get() != 'Disk list':
+            if row in self.archive_ids and len(self.selected_disks()) == 1:
+                self.launch_dialog()
+            return
+        if row in self.set_rows:
+            self.disks.focus(row)
+            self.select_set()
+        elif row in self.disk_rows:
+            self.disks.selection_set(row)
+            self.disks.focus(row)
+            self.select_disk()
+            if self.current:
+                self.tabs.select(self.contents_tab)
+            elif self.active_archive.captures:
+                self.decode_archive()
+        return 'break'
+
+    def decode_archive(self):
+        if self.active_archive and self.active_archive.captures:
+            decode_dialog(self, self.active_archive)
+
+    def archive_files(self):
+        if self.active_archive:
+            from health_ui import show_text
+            d = self.active_archive
+            show_text(self.win, 'Archive files', str(d.folder) + '\n\n' +
+                      '\n'.join(f'{p.name}  •  {self.inventory_sizes[p]:,} bytes' for p in d.files))
 
     def browser_menu(self, event):
         from group_ui import browser_menu
@@ -464,6 +559,7 @@ class App(CollectionBrowser):
         except (OSError, ValueError) as e: self.error(e)
     def open_folder(self):
         if self.current: self.open_path(self.current.parent)
+        elif self.active_archive: self.open_path(self.active_archive.folder)
     def checksum(self):
         if not self.current:
             return
@@ -520,8 +616,8 @@ class App(CollectionBrowser):
         if self.current: self.start([self.current],None,False,False,'auto','svga_s3',False)
     def launch_dialog(self):
         if not self.current or self.session: return
-        win=tk.Toplevel(self.win); win.title('Configure DOSBox session'); win.transient(self.win); win.grab_set(); win.geometry('660x490'); frame=ttk.Frame(win,padding=14); frame.pack(fill='both',expand=True); images=[self.current]; b=[None]; boot=tk.BooleanVar(); workspace=tk.BooleanVar(value=True); preserve=tk.BooleanVar(); cycles=tk.StringVar(value='auto'); machine=tk.StringVar(value='svga_s3'); btext=tk.StringVar(value='None')
-        ttk.Label(frame,text='Drive A: / boot disk queue',style='Sub.TLabel').pack(anchor='w'); queue=tk.Listbox(frame,height=5); queue.pack(fill='x',pady=5); queue.insert('end',str(self.current)); buttons=ttk.Frame(frame); buttons.pack(fill='x')
+        win=tk.Toplevel(self.win); win.title('Configure DOSBox session'); win.transient(self.win); win.grab_set(); win.geometry('660x490'); frame=ttk.Frame(win,padding=14); frame.pack(fill='both',expand=True); images=self.selected_disks() or [self.current]; b=[None]; boot=tk.BooleanVar(); workspace=tk.BooleanVar(value=True); preserve=tk.BooleanVar(); cycles=tk.StringVar(value='auto'); machine=tk.StringVar(value='svga_s3'); btext=tk.StringVar(value='None')
+        ttk.Label(frame,text='Drive A: / boot disk queue',style='Sub.TLabel').pack(anchor='w'); queue=tk.Listbox(frame,height=5); queue.pack(fill='x',pady=5); queue.insert('end',*(str(p) for p in images)); buttons=ttk.Frame(frame); buttons.pack(fill='x')
         def add():
             p=self.pick()
             if p: images.append(p); queue.insert('end',str(p))
@@ -585,6 +681,8 @@ class App(CollectionBrowser):
     def close(self):
         if self.session: messagebox.showinfo('Emulator running','Exit the emulator first so its temporary copies can be cleaned up.',parent=self.win); return
         self.remember_note()
+        if any(lane == 'decode' for _, lane in self.jobs):
+            self.status.set('Wait for the decode to finish'); return
         if any((self.generation, lane) in self.jobs for lane in ('catalog-write', 'catalog-pending')):
             self.status.set('Wait for the catalog write to finish')
             return

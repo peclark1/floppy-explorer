@@ -80,6 +80,43 @@ class BrowserGUITests(unittest.TestCase):
         self.wait_for(lambda: app.catalog_data['images'].get('Disk B.img', {}).get('notes') == 'Shared research')
         self.assertEqual(str(app.disks['selectmode']), 'extended')
 
+    def test_disk_list_grouping_missing_capture_and_variant_selection(self):
+        app = self.app
+        for number in (1, 3):
+            folder = self.media / f'Example disk {number}'
+            folder.mkdir()
+            (folder / 'archive.json').write_text('{"label":"Example Disk '+str(number)+' of 3"}')
+            (folder / 'example.scp').write_bytes(b'capture')
+            if number == 1:
+                fixture(folder / 'example.img')
+                fixture(folder / 'example.decoded-ibm.360.img')
+        app.refresh()
+        self.wait_for(lambda: len(app.disk_rows) == 4)
+        app.search.set('example')
+        self.assertEqual(len(app.disk_rows), 2)
+        self.assertTrue(all(not app.disks.get_children(row) for row in app.disks.get_children()))
+        header = next(iter(app.set_rows))
+        self.assertIn('1 possibly missing', app.disks.item(header, 'text'))
+        app.disks.focus(header)
+        app.select_set()
+        self.assertEqual(len(app.disks.selection()), 2)
+        self.assertEqual(len(app.selected_disks()), 1)
+        image_row = next(row for row,d in app.disk_rows.items() if d.images)
+        app.disks.focus(image_row)
+        app.disks.selection_set(image_row)
+        app.select_disk()
+        app.image_choice.set('example.decoded-ibm.360.img')
+        app.choose_archive_image()
+        self.assertEqual(app.current.name, 'example.decoded-ibm.360.img')
+        app.populate()
+        self.assertEqual(app.current.name, 'example.decoded-ibm.360.img')
+        app.filter.set('Without images')
+        app.populate()
+        self.assertEqual(len(app.disk_rows), 1)
+        self.assertIsNone(app.current)
+        self.assertEqual(app.active_archive.status, 'Needs decoding')
+        self.assertNotIn('disabled', app.decode_button.state())
+
     def test_shared_mode_refresh_and_disconnection_with_mock_transport(self):
         app = self.app
         external_directory = self.base / 'shared'

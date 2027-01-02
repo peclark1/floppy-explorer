@@ -11,13 +11,21 @@ from catalog_store import CatalogConflict, CatalogStore, check_implicit_local_me
 from collections_model import Collection, lexical_absolute, relative_name
 from groups import group_members, group_title, matching_paths
 from historical import PROFILES, configure_custom_cpm
+from disk_browser import disk_inventory, infer_sets, natural, normalize
+
+
+class InventoryLabels(dict):
+    def __init__(self):
+        super().__init__()
+        self.manifests = {}
+        self.dates = {}
 
 
 def inventory(collection, external=()):
     root = collection.media_root
     if not root.is_dir():
         return False, {}, {}
-    disks, labels = {}, {}
+    disks, labels = {}, InventoryLabels()
 
     def walk_error(error):
         if Path(error.filename) == root:
@@ -33,6 +41,8 @@ def inventory(collection, external=()):
                     content = stream.read(2_000_001)
                 if len(content) <= 2_000_000:
                     label = str(json.loads(content.decode('utf-8-sig')).get('label', ''))
+                    labels.manifests[Path(folder)] = label
+                    labels.dates[Path(folder)] = manifest.stat().st_mtime
             except (OSError, ValueError, AttributeError):
                 pass
         for name in files:
@@ -41,10 +51,12 @@ def inventory(collection, external=()):
                 continue
             try:
                 key = collection.identity(path)
-                disks[path] = path.stat().st_size
+                stat = path.stat()
+                disks[path] = stat.st_size
+                labels.dates[path] = stat.st_mtime
             except (OSError, ValueError):
                 continue
-            if path.suffix.lower() in ('.img', '.ima'):
+            if path.suffix.lower() in MEDIA:
                 labels[key] = ' '.join((label, path.parent.name, path.stem))
     for path in external:
         try:
@@ -110,6 +122,8 @@ class CollectionBrowser:
         self.inventory_sizes = {}
         self.disk_labels = {}
         self.images = []
+        self.disk_rows = {}
+        self.active_archive = None
         self.catalog_data = self.catalog_cache.get(collection.id,
                             empty_catalog(collection.id, collection.name))
         self.catalog_revision_known = collection.id in self.catalog_cache
@@ -310,10 +324,19 @@ class CollectionBrowser:
         return self.apply_catalog(edit, base=base, done=done)
 
     def selected_disks(self):
-        return list(dict.fromkeys(self.archive_ids[item] for item in self.disks.selection()
-                                  if item in self.archive_ids))
+        selection = set(self.disks.selection())
+        rows = self.disks.get_children() if self.view.get() == 'Disk list' else self.disks.selection()
+        return list(dict.fromkeys(self.archive_ids[item] for item in rows
+                                  if item in selection and item in self.archive_ids))
 
     def populate(self, prefer=None):
+        if self.view.get() == 'Disk list':
+            return self.populate_disk_list(prefer)
+        self.disk_rows = {}
+        self.active_archive = None
+        self.set_rows = {}
+        self.disks.configure(displaycolumns=('size',))
+        self.update_archive_panel(None)
         selected = set(self.selected_disks()) if prefer is None else {prefer}
         active = prefer or self.current
         old_nodes = {self.browser_nodes[item] for item in self.browser_nodes
@@ -346,7 +369,7 @@ class CollectionBrowser:
             available = path in self.inventory_sizes
             title = ('★ ' if self.disk_record(path).get('favorite') else '') + title
             value = f'{self.inventory_sizes[path]/1024:g} KiB' if available else 'Unavailable'
-            item = self.disks.insert(parent, 'end', text=title, values=(value,),
+            item = self.disks.insert(parent, 'end', text=title, values=('', value),
                                      tags=() if available else ('review',))
             if group:
                 self.row_groups[item] = group
@@ -426,13 +449,135 @@ class CollectionBrowser:
             self.show_disk(None)
         self.status.set(f'{len(set(self.archive_ids.values()))} disks shown / {len(self.images)} browseable images')
 
+    def populate_disk_list(self, prefer=None):
+        old_images = {d.key: self.archive_ids.get(i) for i, d in getattr(self, 'disk_rows', {}).items()}
+        selected = set(self.selected_disks())
+        active = prefer or self.current
+        old = getattr(self, 'active_archive', None)
+        old_key = old.key if old else None
+        selected_keys = {self.disk_rows[i].key for i in self.disks.selection()
+                         if i in getattr(self, 'disk_rows', {})}
+        if prefer:
+            selected, selected_keys = {prefer}, set()
+        self.disks.delete(*self.disks.get_children())
+        self.disks.configure(displaycolumns=('status', 'size'))
+        self.archive_ids, self.browser_nodes, self.row_groups, self.disk_rows = {}, {}, {}, {}
+        self.set_rows = {}
+        self.set_details = {}
+        self.disks.tag_configure('set-header', background=self.appearance.palette['control'])
+        records = disk_inventory(self.root, self.inventory_sizes,
+                                 getattr(self.disk_labels, 'manifests', {}),
+                                 getattr(self.disk_labels, 'dates', {}))
+        query = self.search.get().strip().casefold()
+        mode = self.filter.get()
+        groups = self.catalog_data['groups']
+        recent = self.state.get('recent', [])
+        by_path = {p: d for d in records for p in d.files}
+        assigned = set()
+        sets = []
+        # Explicit catalog membership takes precedence over inferred names.
+        for key, group in sorted(groups.items(), key=lambda x: natural(x[1]['name'])):
+            members = []
+            for m in group_members(group):
+                p = self.root / m['path'] if m['path'] else None
+                d = by_path.get(p)
+                if d and d.key not in assigned:
+                    assigned.add(d.key)
+                    members.append(d)
+            if members:
+                missing = tuple(m['number'] for m in group_members(group)
+                                if m['number'] and (not m['path'] or self.root / m['path'] not in by_path))
+                sets.append((group['name'], members, missing, key))
+        sets.extend((name, disks, missing, None) for name, disks, missing
+                    in infer_sets([d for d in records if d.key not in assigned]))
+        sets.sort(key=lambda x: natural(x[0]))
+        def visible(d, name):
+            if mode == 'Favorites' and not any(self.disk_record(p).get('favorite') for p in d.images):
+                return False
+            if mode == 'Recent' and not any(str(p) in recent for p in d.images):
+                return False
+            if mode == 'Without images' and d.images or mode == 'Needs decoding' and d.status != mode or mode == 'Incomplete' and d.status != mode:
+                return False
+            return not query or query in ' '.join((name, d.title, str(d.folder), *(p.name for p in d.files))).casefold() or normalize(query) in normalize(name)
+        sort = self.sort.get()
+        if sort != 'Grouped by title':
+            all_rows = [(d, name, key) for name, disks, _, key in sets for d in disks if visible(d, name)]
+            def order(row):
+                d = row[0]
+                return {'Alphabetical': natural(d.title), 'Recently archived': -d.created,
+                        'Disk format (size)': (self.inventory_sizes.get(d.preferred, -1), natural(d.title)),
+                        'Decoding status': (d.status, natural(d.title))}[sort]
+            sets = [(name, [d], (), key) for d, name, key in sorted(all_rows, key=order)]
+        chosen, focus, first = [], None, None
+        for name, disks, missing, group in sets:
+            shown = [d for d in disks if visible(d, name)]
+            if not shown:
+                continue
+            header = None
+            if sort == 'Grouped by title' and (len(disks) > 1 or missing or group):
+                summary = f'{sum(bool(d.images) for d in disks)}/{len(disks)} images'
+                heading = name + (f'  ·  {len(missing)} possibly missing' if missing else '')
+                header = self.disks.insert('', 'end', text=heading, values=(summary, ''), tags=('set-header',))
+                self.set_rows[header] = []
+                self.set_details[header] = (name, summary, missing)
+                if group:
+                    self.row_groups[header] = group
+            for d in shown:
+                image = active if active in d.images else old_images.get(d.key)
+                if image not in d.images: image = d.preferred
+                if old and d.key == old_key and self.current in d.images and not prefer:
+                    image = self.current
+                row = self.disks.insert('', 'end', text=('★ ' if image and self.disk_record(image).get('favorite') else '') + d.title,
+                    values=(d.status, f'{self.inventory_sizes[image]/1024:g} KiB' if image else ''),
+                    tags=() if image else ('review',))
+                self.disk_rows[row] = d
+                if header:
+                    self.set_rows[header].append(row)
+                if group:
+                    self.row_groups[row] = group
+                if image:
+                    self.archive_ids[row] = image
+                first = first or row
+                if d.key in selected_keys or any(p in selected for p in d.images):
+                    chosen.append(row)
+                if active in d.images or (active is None and d.key == old_key):
+                    focus = row
+        if not chosen and (focus or first):
+            chosen = [focus or first]
+        if chosen:
+            self.disks.selection_set(chosen)
+            self.disks.focus(focus if focus in chosen else chosen[0])
+            self.disks.see(self.disks.focus())
+        self.select_disk()
+        self.status.set(f'{len(self.disk_rows)} disks shown / {len(records)} archived disks')
+
+    def select_set(self):
+        row = self.disks.focus()
+        members = getattr(self, 'set_rows', {})
+        rows = members.get(row) or next((r for r in members.values() if row in r), [])
+        if rows:
+            self.disks.selection_set(rows)
+            self.disks.focus(next((r for r in rows if r in self.archive_ids), rows[0]))
+            self.select_disk()
+
     def select_disk(self, event=None):
         selected = self.disks.selection()
         focus = self.disks.focus()
-        item = focus if focus in selected else next((x for x in selected if x in self.archive_ids), '')
+        item = focus if focus in selected else next((x for x in selected if x in self.archive_ids or x in getattr(self, 'disk_rows', {})), '')
+        archive = getattr(self, 'disk_rows', {}).get(item)
+        if archive != getattr(self, 'active_archive', None):
+            self.active_archive = archive
         disk = self.archive_ids.get(item)
         if disk != self.current:
             self.show_disk(disk)
-        count = len(self.selected_disks())
+        self.update_archive_panel(archive)
+        if item in getattr(self, 'set_rows', {}) and item in getattr(self, 'set_details', {}):
+            name, summary, missing = self.set_details[item]
+            self.archive_summary.set(f'{name}  •  {summary}' + ('\nPossibly missing disk numbers: ' + ', '.join(map(str, missing[:80])) + ('…' if len(missing)>80 else '') if missing else ''))
+            self.preview_status.set('Use Select set or double-click its heading to select the displayed disks.')
+        if archive and not disk:
+            self.details.set(archive.status + ' — ' + archive.title)
+            self.preview_status.set('Choose Re-decode to create a new image, or inspect archive files.' if archive.captures else 'No IMG/IMA or supported capture is available.')
+        count = sum(i in self.disk_rows for i in selected) if self.view.get() == 'Disk list' else len(self.selected_disks())
         self.active_disk.set((f'{count} selected · Active disk: {disk.name}' if disk
                               else f'{count} selected · Select an active disk') if count > 1 else '')
