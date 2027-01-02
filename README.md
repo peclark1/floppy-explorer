@@ -1,5 +1,71 @@
 # Floppy Archive Explorer
 
+## Historical PC Profiles — 86Box
+
+**Run historical PC…** is the era-oriented alternative to manually selecting an
+existing VM. It targets 86Box 6.0; install 86Box and its compatible ROMs separately.
+No OS installation media, ROMs or emulator binaries are bundled.
+
+| Hardware profile | Representative era | CPU | Default RAM |
+| --- | --- | --- | --- |
+| IBM PC 5150 (1982) | 1981–1983 | 8088, 4.77 MHz | 256 KiB |
+| IBM PC XT 5160 (1986) | 1983–1986 | 8088, 4.77 MHz | 640 KiB |
+| IBM PC AT 5170 | 1984–1987 | 286, 8 MHz | 512 KiB |
+| IBM PS/2 Model 30-286 | 1988–1990 | 286, 10 MHz | 1 MiB |
+| IBM PS/2 Model 70 type 3 | 1988–1991 | 386DX, 25 MHz | 4 MiB |
+| ASUS 386/33 | 1989–1992 | 386DX, 33 MHz | 8 MiB |
+| ASUS VL/I-486SV2GX4 | 1992–1995 | 486DX2, 66 MHz | 16 MiB |
+| Intel Plato | 1995–1997 | Pentium, 90 MHz | 32 MiB |
+| IBM PCjr | 1984–1985 | 8088, 4.77 MHz | 128 KiB |
+| Tandy 1000 SX | 1986–1988 | 8088, 7.16 MHz | 640 KiB |
+
+Each profile has representative OS choices, graphics, floppy drives and fixed
+HDD geometry where supported. Duplicate/customize a profile to change supported
+CPU speed, RAM, video or drives without altering your existing machines. The
+initial suggestion uses the floppy geometry or filename; it is not a compatibility
+or bootability determination. PS/2, XENIX and OS/2 setups may require manual
+reference disks, BIOS setup and appropriate installation media.
+
+### Install once, then run archived software
+
+1. Choose the hardware and OS, and select an installation/boot disk from the
+   existing Boot Disk Library. Use **Add OS…** for a different OS/version.
+2. Create a **Persistent machine** with a name. With no HDD template, its disk
+   is blank. Boot the selected installation floppy or boot-library floppy and
+   install the OS normally in 86Box. Close 86Box when finished.
+3. Select the stopped machine and click **Snapshot machine as OS template…**.
+   This copies the HDD and BIOS NVR files into a new template rather than
+   modifying the original. The OS profile remembers the template and the
+   collection's boot-disk choice. Alternatively, choose an existing full raw
+   HDD image of exactly the profile's CHS size and save it as an OS template.
+4. Choose **Clean session** and **Boot installed hard disk** for disposable
+   runs using that template; choose **Persistent machine** to retain guest
+   changes, or **Boot archived disk** to boot the selected floppy directly.
+
+Archive images and library boot floppies are always copied to a private queue.
+A: is used for the chosen boot floppy, B: for another compatible image. When
+booting from HDD, compatible data media goes into B: (A: is empty). Other
+selected images remain available through **Open floppy queue** and 86Box's
+Media menu. Close 86Box before opening another session. Only modified floppy
+copies may be explicitly exported; original media and HDD templates are not
+mounted writable. A successful process start remembers the hardware, OS, mode
+and selected persistent machine per archived disk on this host.
+
+Managed HDDs, snapshots and BIOS files are local to
+`~/.local/share/floppy-archive-explorer/historical-pcs` (or the corresponding
+XDG/local Windows data directory), separate from the archive and catalog.
+Back them up if you want to preserve installed software. The launcher regenerates
+the managed VM's hardware config at each launch; persistent HDD and NVR survive,
+but arbitrary hardware changes made in 86Box are not retained. If a session
+crashes and leaves a lock, verify 86Box is stopped, back up the machine, and
+inspect its `.historical-pc.lock` and `86box.cfg.fae-backup` before removing
+stale markers. The old 86Box, DOSBox, MAME and SIMH launch paths remain available.
+
+Validation: the generated hardware identifiers and configuration keys were
+checked against 86Box 6.0 source. Automated tests cover disk isolation, geometry,
+custom profiles, persistent machines and snapshots. Actual guest boot and
+installation tests with ROMs must still be performed on the target system.
+
 ## Disk-centric Archive Explorer
 
 The default **Disk list** view shows one row per archived disk, including capture-only
