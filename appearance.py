@@ -110,7 +110,7 @@ class Appearance:
     def paint(self, widget, recursive=False):
         p = self.palette
         try:
-            if isinstance(widget, (tk.Tk, tk.Toplevel, tk.Frame)):
+            if isinstance(widget, (tk.Tk, tk.Toplevel, tk.Frame, tk.Canvas)):
                 widget.configure(background=p['window'])
             elif isinstance(widget, (tk.Text, tk.Listbox, tk.Entry)):
                 widget.configure(background=p['panel'], foreground=p['text'],

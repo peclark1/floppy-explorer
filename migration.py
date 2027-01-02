@@ -5,6 +5,8 @@ from dataclasses import dataclass, field
 from pathlib import PurePosixPath, PureWindowsPath
 from uuid import UUID, uuid5
 
+from boot_library import (BOOT_SCHEMA, DIRECTORY_SCHEMA, enable_library, enable_directory_library,
+                          entry_path, validate_library)
 from catalog_store import MAX_BYTES, unique_fields, validate
 from collections_model import relative_name
 from groups import new_group
@@ -13,6 +15,8 @@ from groups import new_group
 LEGACY_FIELDS = ('notes', 'filesystem_profiles', 'checksums', 'hashes', 'catalog_documents',
                  'emulator_associations')
 PORTABLE = 'floppy-explorer-catalog-v2'
+PORTABLE_BOOT = 'floppy-explorer-catalog-v3'
+PORTABLE_DIRECTORY = 'floppy-explorer-catalog-v4'
 
 
 def _absolute(value):
@@ -78,7 +82,7 @@ class Preview:
                   'filesystem_profiles': 'Filesystem selections', 'custom_cpm_profiles': 'Custom CP/M definitions',
                   'catalog_documents': 'Documentation references', 'checksums': 'Checksum baselines',
                   'hashes': 'Other recorded hashes', 'emulator': 'Logical emulator associations',
-                  'research': 'Historical research'}
+                  'research': 'Historical research', 'boot_disks': 'Boot disk definitions'}
         lines = [f'{label}: {self.added[key]}' for key, label in labels.items()]
         for label, items in [('Unresolved', self.unresolved), ('Conflicts', self.conflicts),
                              ('Duplicates', self.duplicates)]:
@@ -149,15 +153,19 @@ def legacy_preview(collection, current, state, aliases=()):
 
 
 def portable_document(data):
-    return dict(schema=PORTABLE, **{section: data[section]
-                                  for section in ('images', 'groups', 'custom_cpm_profiles')})
+    document = dict(schema=PORTABLE, **{section: data[section]
+                    for section in ('images', 'groups', 'custom_cpm_profiles')})
+    if data['schema'] >= BOOT_SCHEMA:
+        document.update(schema=PORTABLE_DIRECTORY if data['schema'] >= DIRECTORY_SCHEMA else PORTABLE_BOOT,
+                        boot_disks=data['boot_disks'])
+    return document
 
 
 def portable_preview(collection, current, document):
     paths = PathMap(collection)
     preview = Preview(deepcopy(current))
     schema = document.get('schema') if isinstance(document, dict) else None
-    if schema not in ('floppy-explorer-catalog-v1', PORTABLE):
+    if schema not in ('floppy-explorer-catalog-v1', PORTABLE, PORTABLE_BOOT, PORTABLE_DIRECTORY):
         raise ValueError('Unsupported portable metadata format')
     for name, record in document['images'].items():
         try:
@@ -174,7 +182,7 @@ def portable_preview(collection, current, document):
                     preview.unresolved.append(f'{name} — documentation: {error}')
                     continue
             preview.image(name, key, value)
-    if schema == PORTABLE:
+    if schema in (PORTABLE, PORTABLE_BOOT, PORTABLE_DIRECTORY):
         from groups import validate_group
         for key, group in document['groups'].items():
             validate_group(key, group)
@@ -193,6 +201,21 @@ def portable_preview(collection, current, document):
     else:
         for name, package in document['packages'].items():
             _legacy_group(name, package, preview, paths.existing)
+    if schema in (PORTABLE_BOOT, PORTABLE_DIRECTORY):
+        validate_library(document)
+        for identifier, entry in document['boot_disks'].items():
+            try:
+                entry_path(collection, entry)
+            except (OSError, ValueError) as error:
+                preview.unresolved.append(f'Boot disk {entry["name"]}: {error}')
+                continue
+            if entry['image']['kind'] == 'directory':
+                if schema != PORTABLE_DIRECTORY:
+                    raise ValueError('Directory boot disks require portable format v4')
+                enable_directory_library(preview.data)
+            else:
+                enable_library(preview.data)
+            preview.put(preview.data['boot_disks'], identifier, entry, entry['name'], 'boot_disks')
     validate(preview.data, collection.id)
     return preview
 

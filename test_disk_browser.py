@@ -28,6 +28,15 @@ class DiskBrowserTests(unittest.TestCase):
         p.write_bytes(data)
         return p
 
+    def test_v0131_saved_collection_with_boot_directory_round_trips(self):
+        saved = self.collection.config()
+        boot = self.root / 'BootDisks'
+        saved['boot_directory'] = str(boot)
+        restored = Collection(**json.loads(json.dumps(saved)))
+        self.assertEqual(restored.boot_directory, boot)
+        self.assertEqual(restored.config()['boot_directory'], str(boot))
+        self.assertEqual(restored.media_root, self.media)
+
     def test_disk_inventory_capture_only_manifest_and_variants(self):
         self.file('a/archive.json', json.dumps({'label':'IBM DOS 5.0 Disk 1 of 3'}).encode())
         self.file('a/disk.scp')
