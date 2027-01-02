@@ -1,10 +1,17 @@
 """Logical disk groups and their presentation rules."""
+import re
 from uuid import uuid4
 
 from collections_model import relative_name, uuid_string
 
 
 GROUP_FIELDS = ('name', 'type', 'description', 'notes', 'publisher', 'platform', 'version')
+
+
+def natural_key(value):
+    """Case-folded filename order with contiguous numbers sorted numerically."""
+    return tuple((1, int(part)) if part.isdecimal() else (0, part)
+                 for part in re.split(r'(\d+)', str(value).casefold()))
 
 
 def new_group(name, paths=(), *, group_id=None):

@@ -110,7 +110,7 @@ class Appearance:
     def paint(self, widget, recursive=False):
         p = self.palette
         try:
-            if isinstance(widget, (tk.Tk, tk.Toplevel, tk.Frame)):
+            if isinstance(widget, (tk.Tk, tk.Toplevel, tk.Frame, tk.Canvas)):
                 widget.configure(background=p['window'])
             elif isinstance(widget, (tk.Text, tk.Listbox, tk.Entry)):
                 widget.configure(background=p['panel'], foreground=p['text'],
@@ -131,6 +131,7 @@ class Appearance:
             elif isinstance(widget, ttk.Treeview):
                 widget.tag_configure('issue', foreground=p['error'])
                 widget.tag_configure('review', foreground=p['warning'])
+                widget.tag_configure('set-header', background=p['control'], foreground=p['text'])
             if recursive:
                 for child in widget.winfo_children():
                     self.paint(child, True)

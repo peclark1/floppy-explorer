@@ -16,3 +16,10 @@ jobs:
           python-version: '3.12'
       - name: Run unit tests
         run: python -m unittest -v
+
+      - name: Run desktop integration tests
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb xauth
+          FLOPPY_GUI_TESTS=1 xvfb-run -a python -m unittest test_v013_gui -v
